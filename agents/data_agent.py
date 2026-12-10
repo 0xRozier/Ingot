@@ -84,13 +84,13 @@ class DataAgent(BaseAgent):
             "--family", self._family,
             "--draw", *draw_seeds,
             "--write-draw",
-            "--out", str(draw_path),
+            "--out", str(draw_path.resolve()),
         ]
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            cwd=str(self._ingot_repo),
+            cwd=str(self._ingot_repo.resolve()),
         )
         if result.returncode != 0:
             logger.error("Draw failed: {e}", e=result.stderr)
@@ -107,14 +107,14 @@ class DataAgent(BaseAgent):
         cmd = [
             sys.executable, "-m", "miner.ternary.teacher_data",
             "--family", self._family,
-            "--data", str(draw_path),
-            "--out", str(out_path),
+            "--data", str(draw_path.resolve()),
+            "--out", str(out_path.resolve()),
         ]
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            cwd=str(self._ingot_repo),
+            cwd=str(self._ingot_repo.resolve()),
         )
         if result.returncode != 0:
             logger.error("Teacher inference failed: {e}", e=result.stderr)

@@ -193,21 +193,21 @@ class TrainerAgent(BaseAgent):
     async def _pack_delta(self, base_gguf: Path, delta_path: str, work_dir: Path) -> str | None:
         """Pack a safetensors delta back into a GGUF file."""
         try:
-            sys.path.insert(0, str(self._ingot_repo))
+            sys.path.insert(0, str(self._ingot_repo.resolve()))
             from safetensors.torch import load_file
             from miner.ternary.pack import pack
+            from transformers import AutoConfig
 
             delta = load_file(delta_path)
             out_gguf = work_dir / "output.gguf"
 
             teacher_dir = self._find_teacher_dir()
-            text_config = None
-            if teacher_dir:
-                import json
-                cfg_path = teacher_dir / "config.json"
-                if cfg_path.exists():
-                    with open(cfg_path) as f:
-                        text_config = type("C", (), json.load(f))()
+            if teacher_dir is None:
+                logger.error("Cannot pack: teacher dir not found")
+                return None
+
+            cfg = AutoConfig.from_pretrained(teacher_dir)
+            text_config = getattr(cfg, "text_config", cfg)
 
             n = pack(base_gguf, delta, out_gguf, text_config)
             logger.info("Packed {n} tensors into {p}", n=n, p=out_gguf)
@@ -219,14 +219,14 @@ class TrainerAgent(BaseAgent):
 
     def _find_base_gguf(self) -> Path | None:
         """Find the base GGUF model (genesis or downloaded king)."""
-        # Check common locations
-        for pattern in ["*.gguf", "genesis*.gguf", "king*.gguf"]:
-            matches = list(self._models_dir.glob(pattern))
-            if matches:
-                return matches[0]
-        # Check ingot repo models
-        for pattern in ["*.gguf"]:
-            matches = list((self._ingot_repo / "models").glob(pattern)) if (self._ingot_repo / "models").exists() else []
+        search_dirs = [
+            self._models_dir,
+            self._models_dir / "genesis",
+        ]
+        for d in search_dirs:
+            if not d.exists():
+                continue
+            matches = sorted(d.glob("*.gguf"))
             if matches:
                 return matches[0]
         return None

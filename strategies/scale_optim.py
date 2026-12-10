@@ -17,14 +17,40 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 from loguru import logger
-from safetensors.torch import save_file
+from safetensors.torch import save_file, load_file
 
 from strategies.base import BaseStrategy, StrategyResult
 
 GROUP = 128
+
+
+def _ingot_path() -> str:
+    return str(Path(__file__).resolve().parent.parent / "ingot")
+
+
+def _load_text_config(teacher_dir: Path):
+    """Load text_config via AutoConfig — needed for linear_map/row_perm."""
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(teacher_dir)
+    return getattr(cfg, "text_config", cfg)
+
+
+def _build_gguf_to_hf(text_config) -> dict[str, str]:
+    """Build reversed map: gguf_tensor_name → hf_module_path (for folded linears only)."""
+    sys.path.insert(0, _ingot_path())
+    from miner.ternary.model import linear_map
+    hf_to_gguf = linear_map(list(text_config.layer_types))
+    return {gname: hf_path for hf_path, gname in hf_to_gguf.items()}
+
+
+def _load_teacher_weights(teacher_dir: Path) -> dict[str, torch.Tensor]:
+    """Load all teacher BF16 weights from safetensors files."""
+    weights: dict[str, torch.Tensor] = {}
+    for f in sorted(teacher_dir.glob("*.safetensors")):
+        weights.update(load_file(str(f)))
+    return weights
 
 
 class ScaleOptimStrategy(BaseStrategy):
@@ -58,98 +84,118 @@ class ScaleOptimStrategy(BaseStrategy):
         prev_delta: Path | None,
         work_dir: Path,
     ) -> StrategyResult:
-        # Import ingot modules
-        sys.path.insert(0, str(Path("ingot")))
-        from src.common.gguf.reader import read_header
+        sys.path.insert(0, _ingot_path())
         from miner.ternary.model import fwht, signs_for, read_pq2, row_perm
+        from src.common.gguf.reader import read_header
 
         g = read_header(base_gguf)
+        text_config = _load_text_config(teacher_dir)
+        gguf_to_hf = _build_gguf_to_hf(text_config)
+        teacher_weights = _load_teacher_weights(teacher_dir)
 
-        # Load teacher weights
-        teacher_weights = self._load_teacher_weights(teacher_dir)
+        # Load previous delta once if provided
+        prev_delta_data: dict[str, torch.Tensor] | None = None
+        if prev_delta is not None:
+            prev_delta_data = load_file(str(prev_delta))
 
         delta: dict[str, torch.Tensor] = {}
         total_improved = 0
         total_groups = 0
 
-        for tname, tinfo in g.tensors.items():
+        for gname, hf_path in gguf_to_hf.items():
+            if gname not in g.tensors:
+                continue
+            tinfo = g.tensors[gname]
             if tinfo.ggml_type != 142:  # PQ2_0
                 continue
 
-            logger.info("Optimizing scales for {t}", t=tname)
-
-            # Read current codes and scales
-            codes, scales = read_pq2(base_gguf, g, tname)
-            # codes: int8 [out, in], scales: fp16 [out, in/GROUP]
-
-            # Get Hadamard rotation params
-            block, signs = signs_for(g, tname)
-
-            # Find corresponding teacher weight
-            teacher_w = self._find_teacher_weight(tname, teacher_weights, g)
-            if teacher_w is None:
-                logger.debug("No teacher weight for {t}, skipping", t=tname)
+            # Find the matching teacher weight:
+            # hf_path is like "model.layers.0.self_attn.q_proj" for a linear —
+            # the teacher stores it as "model.layers.0.self_attn.q_proj.weight"
+            teacher_key = hf_path + ".weight"
+            if teacher_key not in teacher_weights:
+                # lm_head has no ".weight" suffix in some models
+                teacher_key = hf_path
+            if teacher_key not in teacher_weights:
+                logger.warning("Teacher weight not found for {g} (HF: {h})", g=gname, h=hf_path)
                 continue
 
-            # Apply row permutation if needed
-            from miner.ternary.model import small_map
-            rp = row_perm(tname, self._get_text_config(teacher_dir))
+            teacher_w = teacher_weights[teacher_key]
+            logger.info("Optimizing {g} ← {h} {s}", g=gname, h=teacher_key, s=list(teacher_w.shape))
+
+            # Read current codes and scales from GGUF
+            codes, scales = read_pq2(base_gguf, g, gname)
+
+            # Apply row permutation (gguf tiled order → HF grouped order)
+            rp = row_perm(gname, text_config)
             if rp is not None:
-                teacher_w = teacher_w[rp]
+                codes = codes[rp]
+                scales = scales[rp]
 
-            # Rotate teacher to Hadamard basis: w_rotated = fwht(w * signs, block)
-            w_rotated = fwht(
-                teacher_w.float() * signs.float(),
-                block,
-            )
+            # Apply previous delta if provided (delta keys use gguf names in HF row order)
+            if prev_delta_data is not None:
+                c_key = f"{gname}:codes"
+                s_key = f"{gname}:scales"
+                if c_key in prev_delta_data:
+                    codes = prev_delta_data[c_key]
+                if s_key in prev_delta_data:
+                    scales = prev_delta_data[s_key]
 
-            # Apply previous delta if provided
-            if prev_delta is not None:
-                codes, scales = self._apply_delta(prev_delta, tname, codes, scales)
+            # Get Hadamard rotation params
+            block, signs = signs_for(g, gname)
+
+            # Rotate teacher to Hadamard basis: w_rotated = fwht(w_teacher * signs, block)
+            w_rotated = fwht(teacher_w.float() * signs.float(), block)
 
             out_dim, in_dim = codes.shape
             n_groups = in_dim // GROUP
             new_scales = scales.clone()
             improved = 0
 
+            # Vectorized per-row optimization
+            codes_f = codes.float()  # [out, in]
             for row in range(out_dim):
-                for grp in range(n_groups):
-                    start = grp * GROUP
-                    end = start + GROUP
-                    c = codes[row, start:end].float()
-                    w = w_rotated[row, start:end]
+                c_row = codes_f[row]  # [in]
+                w_row = w_rotated[row]  # [in]
 
-                    # c^T @ c — number of non-zero codes in group
-                    ctc = (c * c).sum()
-                    if ctc < 1e-8:
-                        # All codes are zero, scale doesn't matter
-                        continue
+                # Reshape to [n_groups, GROUP]
+                c_groups = c_row.reshape(n_groups, GROUP)
+                w_groups = w_row.reshape(n_groups, GROUP)
 
-                    # Optimal scale: s* = (c^T @ w) / (c^T @ c)
-                    s_star = (c * w).sum() / ctc
+                # c^T @ c per group
+                ctc = (c_groups * c_groups).sum(dim=1)  # [n_groups]
+                # c^T @ w per group
+                ctw = (c_groups * w_groups).sum(dim=1)  # [n_groups]
 
-                    # Compute improvement
-                    old_s = scales[row, grp].float()
-                    old_err = ((w - old_s * c) ** 2).sum().item()
-                    new_err = ((w - s_star * c) ** 2).sum().item()
+                # Optimal scale: s* = ctw / ctc (where ctc > 0)
+                nonzero = ctc > 1e-8
+                s_star = torch.zeros(n_groups)
+                s_star[nonzero] = ctw[nonzero] / ctc[nonzero]
 
-                    if new_err < old_err - 1e-12:
-                        new_scales[row, grp] = s_star.half()
-                        improved += 1
+                # Old scales for comparison
+                old_s = scales[row].float()  # [n_groups]
 
-                    total_groups += 1
+                # Compute errors: ||w - s*c||² per group
+                old_err = ((w_groups - old_s.unsqueeze(1) * c_groups) ** 2).sum(dim=1)
+                new_err = ((w_groups - s_star.unsqueeze(1) * c_groups) ** 2).sum(dim=1)
+
+                # Update where improved
+                better = nonzero & (new_err < old_err - 1e-12)
+                new_scales[row, better] = s_star[better].half()
+                improved += better.sum().item()
+                total_groups += n_groups
 
             total_improved += improved
             logger.info(
-                "{t}: improved {n}/{total} groups",
-                t=tname,
+                "{g}: improved {n}/{total} groups",
+                g=gname,
                 n=improved,
                 total=out_dim * n_groups,
             )
 
-            # Store delta (codes unchanged, only scales updated)
-            delta[f"{tname}:codes"] = codes
-            delta[f"{tname}:scales"] = new_scales
+            # Store delta (codes unchanged, only scales updated; both in HF row order)
+            delta[f"{gname}:codes"] = codes
+            delta[f"{gname}:scales"] = new_scales
 
         # Save delta
         out_path = work_dir / "delta_scale_optim.safetensors"
@@ -167,66 +213,3 @@ class ScaleOptimStrategy(BaseStrategy):
             codes_flipped=0,  # codes unchanged
             metadata={"groups_improved": total_improved, "total_groups": total_groups},
         )
-
-    def _load_teacher_weights(self, teacher_dir: Path) -> dict[str, torch.Tensor]:
-        """Load teacher BF16 weights from safetensors."""
-        from safetensors.torch import load_file
-        weights = {}
-        for f in sorted(teacher_dir.glob("*.safetensors")):
-            weights.update(load_file(str(f)))
-        return weights
-
-    def _find_teacher_weight(
-        self, gguf_name: str, teacher_weights: dict[str, torch.Tensor], g: Any
-    ) -> torch.Tensor | None:
-        """Map a GGUF tensor name to its teacher weight."""
-        # GGUF names like "blk.0.attn_qkv.weight" map to HF names
-        # The mapping depends on the model architecture; we use the
-        # name conventions from ingot's model.py
-        # Simple heuristic: try direct match and common transforms
-        for key, val in teacher_weights.items():
-            # Normalize both names for matching
-            if _normalize_name(gguf_name) in _normalize_name(key):
-                return val
-        return None
-
-    def _get_text_config(self, teacher_dir: Path) -> Any:
-        """Load text_config from teacher model."""
-        import json
-        cfg_path = teacher_dir / "config.json"
-        if cfg_path.exists():
-            with open(cfg_path) as f:
-                cfg = json.load(f)
-            # Return as simple namespace for row_perm compatibility
-            return _DictNamespace(cfg)
-        return None
-
-    def _apply_delta(
-        self, delta_path: Path, tname: str, codes: torch.Tensor, scales: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Override codes/scales from a previous delta."""
-        from safetensors.torch import load_file
-        delta = load_file(str(delta_path))
-        c_key = f"{tname}:codes"
-        s_key = f"{tname}:scales"
-        if c_key in delta:
-            codes = delta[c_key]
-        if s_key in delta:
-            scales = delta[s_key]
-        return codes, scales
-
-
-class _DictNamespace:
-    """Simple namespace wrapper for dict access via attributes."""
-    def __init__(self, d: dict):
-        self.__dict__.update(d)
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return self.__dict__[name]
-        except KeyError:
-            raise AttributeError(name)
-
-
-def _normalize_name(name: str) -> str:
-    """Normalize tensor name for matching."""
-    return name.lower().replace("model.", "").replace(".weight", "").replace("_", ".")

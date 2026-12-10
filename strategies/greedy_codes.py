@@ -18,8 +18,13 @@ from loguru import logger
 from safetensors.torch import save_file, load_file
 
 from strategies.base import BaseStrategy, StrategyResult
-
-GROUP = 128
+from strategies.scale_optim import (
+    _ingot_path,
+    _load_text_config,
+    _build_gguf_to_hf,
+    _load_teacher_weights,
+    GROUP,
+)
 
 
 class GreedyCodesStrategy(BaseStrategy):
@@ -58,69 +63,79 @@ class GreedyCodesStrategy(BaseStrategy):
         prev_delta: Path | None,
         work_dir: Path,
     ) -> StrategyResult:
-        sys.path.insert(0, str(Path("ingot")))
-        from src.common.gguf.reader import read_header
+        sys.path.insert(0, _ingot_path())
         from miner.ternary.model import fwht, signs_for, read_pq2, row_perm
+        from src.common.gguf.reader import read_header
 
         g = read_header(base_gguf)
-        teacher_weights = self._load_teacher_weights(teacher_dir)
+        text_config = _load_text_config(teacher_dir)
+        gguf_to_hf = _build_gguf_to_hf(text_config)
+        teacher_weights = _load_teacher_weights(teacher_dir)
+
+        # Load previous delta once
+        prev_data: dict[str, torch.Tensor] | None = None
+        if prev_delta is not None:
+            prev_data = load_file(str(prev_delta))
 
         delta: dict[str, torch.Tensor] = {}
         total_flips = 0
         total_codes = 0
 
-        for tname, tinfo in g.tensors.items():
+        for gname, hf_path in gguf_to_hf.items():
+            if gname not in g.tensors:
+                continue
+            tinfo = g.tensors[gname]
             if tinfo.ggml_type != 142:  # PQ2_0
                 continue
 
-            codes, scales = read_pq2(base_gguf, g, tname)
-            block, signs = signs_for(g, tname)
-
-            # Apply previous delta
-            if prev_delta is not None:
-                prev = load_file(str(prev_delta))
-                if f"{tname}:codes" in prev:
-                    codes = prev[f"{tname}:codes"]
-                if f"{tname}:scales" in prev:
-                    scales = prev[f"{tname}:scales"]
-
-            teacher_w = self._find_teacher_weight(tname, teacher_weights)
-            if teacher_w is None:
-                delta[f"{tname}:codes"] = codes
-                delta[f"{tname}:scales"] = scales
+            # Resolve teacher weight
+            teacher_key = hf_path + ".weight"
+            if teacher_key not in teacher_weights:
+                teacher_key = hf_path
+            if teacher_key not in teacher_weights:
+                logger.warning("No teacher weight for {g}", g=gname)
                 continue
 
-            # Apply row permutation
-            text_config = self._get_text_config(teacher_dir)
-            rp = row_perm(tname, text_config)
-            if rp is not None:
-                teacher_w = teacher_w[rp]
+            teacher_w = teacher_weights[teacher_key]
 
-            # Rotate teacher
+            # Read codes/scales from GGUF, apply row perm to HF order
+            codes, scales = read_pq2(base_gguf, g, gname)
+            rp = row_perm(gname, text_config)
+            if rp is not None:
+                codes, scales = codes[rp], scales[rp]
+
+            # Override with previous delta
+            if prev_data is not None:
+                if f"{gname}:codes" in prev_data:
+                    codes = prev_data[f"{gname}:codes"]
+                if f"{gname}:scales" in prev_data:
+                    scales = prev_data[f"{gname}:scales"]
+
+            # Hadamard rotation
+            block, signs = signs_for(g, gname)
             w_rotated = fwht(teacher_w.float() * signs.float(), block)
 
             out_dim, in_dim = codes.shape
             n_groups = in_dim // GROUP
             max_flips = int(out_dim * in_dim * self.max_flips_pct)
-            tensor_total = out_dim * in_dim
-            total_codes += tensor_total
+            total_codes += out_dim * in_dim
 
             logger.info(
-                "Greedy search on {t} ({o}x{i}), max_flips={m}",
-                t=tname, o=out_dim, i=in_dim, m=max_flips,
+                "Greedy search on {g} ({o}x{i}), max_flips={m}",
+                g=gname, o=out_dim, i=in_dim, m=max_flips,
             )
 
-            # Compute per-position error
+            # Compute per-position reconstruction error
             codes_f = codes.float()
             scales_expanded = scales.float().repeat_interleave(GROUP, dim=1)
             reconstructed = codes_f * scales_expanded
             errors = (w_rotated - reconstructed) ** 2
 
-            # Flatten and sort by error (descending)
+            # Flatten, sort by error descending
             flat_errors = errors.reshape(-1)
             _, sorted_indices = torch.sort(flat_errors, descending=True)
 
-            # Process top positions in batches
+            # Process top candidates
             flips = 0
             candidates = sorted_indices[:min(len(sorted_indices), max_flips * 3)]
 
@@ -140,13 +155,12 @@ class GreedyCodesStrategy(BaseStrategy):
 
                 best_code = current_code
                 best_err = float("inf")
+                best_scale = scales[row, grp].float()
 
                 for candidate in [-1, 0, 1]:
-                    # Temporarily set the code
                     c_trial = c_slice.clone()
                     c_trial[col - grp_start] = candidate
 
-                    # Compute optimal scale for this group
                     ctc = (c_trial * c_trial).sum()
                     if ctc < 1e-8:
                         s_opt = torch.tensor(0.0)
@@ -169,21 +183,22 @@ class GreedyCodesStrategy(BaseStrategy):
                     flips += 1
 
             total_flips += flips
-            logger.info("{t}: flipped {f} codes", t=tname, f=flips)
+            logger.info("{g}: flipped {f} codes", g=gname, f=flips)
 
-            # Final scale re-optimization for all groups
+            # Final global scale re-optimization for all groups
             codes_f = codes.float()
             for row in range(out_dim):
-                for grp_idx in range(n_groups):
-                    s, e = grp_idx * GROUP, (grp_idx + 1) * GROUP
-                    c = codes_f[row, s:e]
-                    w = w_rotated[row, s:e]
-                    ctc = (c * c).sum()
-                    if ctc >= 1e-8:
-                        scales[row, grp_idx] = ((c * w).sum() / ctc).half()
+                c_row = codes_f[row].reshape(n_groups, GROUP)
+                w_row = w_rotated[row].reshape(n_groups, GROUP)
+                ctc = (c_row * c_row).sum(dim=1)
+                ctw = (c_row * w_row).sum(dim=1)
+                nonzero = ctc > 1e-8
+                new_s = torch.zeros(n_groups)
+                new_s[nonzero] = ctw[nonzero] / ctc[nonzero]
+                scales[row, nonzero] = new_s[nonzero].half()
 
-            delta[f"{tname}:codes"] = codes.to(torch.int8)
-            delta[f"{tname}:scales"] = scales
+            delta[f"{gname}:codes"] = codes.to(torch.int8)
+            delta[f"{gname}:scales"] = scales
 
         out_path = work_dir / "delta_greedy_codes.safetensors"
         save_file(delta, str(out_path))
@@ -196,31 +211,3 @@ class GreedyCodesStrategy(BaseStrategy):
             codes_flipped=total_flips,
             metadata={"total_codes": total_codes},
         )
-
-    def _load_teacher_weights(self, teacher_dir: Path) -> dict[str, torch.Tensor]:
-        from safetensors.torch import load_file as _load
-        weights = {}
-        for f in sorted(teacher_dir.glob("*.safetensors")):
-            weights.update(_load(str(f)))
-        return weights
-
-    def _find_teacher_weight(
-        self, gguf_name: str, teacher_weights: dict[str, torch.Tensor]
-    ) -> torch.Tensor | None:
-        for key, val in teacher_weights.items():
-            if _normalize_name(gguf_name) in _normalize_name(key):
-                return val
-        return None
-
-    def _get_text_config(self, teacher_dir: Path) -> Any:
-        import json
-
-        cfg_path = teacher_dir / "config.json"
-        if cfg_path.exists():
-            with open(cfg_path) as f:
-                return type("Cfg", (), json.load(f))()
-        return None
-
-
-def _normalize_name(name: str) -> str:
-    return name.lower().replace("model.", "").replace(".weight", "").replace("_", ".")

@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from loguru import logger
 
 from strategies.base import BaseStrategy, StrategyResult
+from strategies.scale_optim import _ingot_path
 
 
 class GradientTrainStrategy(BaseStrategy):
@@ -75,7 +76,7 @@ class GradientTrainStrategy(BaseStrategy):
         prev_delta: Path | None,
         work_dir: Path,
     ) -> StrategyResult:
-        sys.path.insert(0, str(Path("ingot")))
+        sys.path.insert(0, _ingot_path())
         from miner.ternary.model import load_model
         from miner.ternary.train import load_rows, chunked_kl, export
         from miner.ternary.pack import delta_from_model

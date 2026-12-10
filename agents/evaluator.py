@@ -112,7 +112,7 @@ class EvaluatorAgent(BaseAgent):
     def _check_model(self, model_path: str) -> tuple[bool, str]:
         """Run ingot check-model validation."""
         try:
-            sys.path.insert(0, str(self._ingot_repo))
+            sys.path.insert(0, str(self._ingot_repo.resolve()))
             from miner.cli import check_model
             error = check_model(model_path, self._family, self._quant)
             if error is None:
@@ -124,37 +124,32 @@ class EvaluatorAgent(BaseAgent):
             return False, str(e)
 
     def _smoke_test(self, model_path: str) -> float | None:
-        """Run KL smoke test on a sample of eval data."""
+        """Run KL smoke test on eval data drawn from the upstream corpus."""
         try:
-            sys.path.insert(0, str(self._ingot_repo))
-            # Use the eval_smoke tool if available, otherwise estimate via
-            # the numerics check on a small sample
+            sys.path.insert(0, str(self._ingot_repo.resolve()))
             from miner.ternary.model import load_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
             import torch
             import torch.nn.functional as F
 
-            model_dir = Path(model_path)
-            if model_dir.is_file():
-                model_dir = model_dir.parent
-
             # Find the GGUF
             gguf_path = Path(model_path)
-            if not gguf_path.suffix == ".gguf":
-                gguf_files = list(model_dir.glob("*.gguf"))
+            if gguf_path.is_dir():
+                gguf_files = sorted(gguf_path.glob("*.gguf"))
                 if not gguf_files:
-                    logger.error("No GGUF found in {p}", p=model_dir)
+                    logger.error("No GGUF found in {p}", p=gguf_path)
                     return None
                 gguf_path = gguf_files[0]
 
-            # Load student
             teacher_dir = self._find_teacher_dir()
             if teacher_dir is None:
                 logger.error("Teacher dir not found for smoke test")
                 return None
 
-            student = load_model(gguf_path, teacher_dir, trainable=False, compute_dtype=torch.bfloat16)
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+            # Load student via upstream loader (handles Hadamard, row perms, etc.)
+            student = load_model(gguf_path, teacher_dir, trainable=False, compute_dtype=torch.bfloat16)
             student = student.to(device).eval()
 
             # Load teacher
@@ -164,36 +159,62 @@ class EvaluatorAgent(BaseAgent):
             teacher.eval()
             tokenizer = AutoTokenizer.from_pretrained(str(teacher_dir))
 
-            # Smoke test prompts
-            prompts = [
-                "The capital of France is",
-                "In quantum mechanics, the uncertainty principle states that",
-                "To implement a binary search tree in Python,",
-                "The mitochondria is the powerhouse of the",
-                "According to the second law of thermodynamics,",
-            ]
+            # Try to load real eval data; fall back to synthetic prompts
+            data_dir = Path(self.config.get("paths", {}).get("data_dir", "data"))
+            data_files = sorted(data_dir.glob("teacher_data_*.jsonl")) + sorted(data_dir.glob("*.jsonl"))
+            rows: list[dict] = []
+            if data_files:
+                import json
+                with open(data_files[0]) as f:
+                    for i, line in enumerate(f):
+                        if i >= self._min_smoke_samples:
+                            break
+                        rows.append(json.loads(line))
 
-            # Evaluate KL
             total_kl = 0.0
             n_tokens = 0
 
             with torch.no_grad():
-                for prompt in prompts[:self._min_smoke_samples]:
-                    tokens = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
-                    if tokens.shape[1] < 2:
-                        continue
+                if rows:
+                    # Evaluate on real data (prompt token IDs from the corpus)
+                    for row in rows:
+                        prompt_ids = row.get("prompt", [])
+                        if len(prompt_ids) < 4:
+                            continue
+                        # Truncate to reasonable length for smoke test
+                        prompt_ids = prompt_ids[:2048]
+                        tokens = torch.tensor([prompt_ids], device=device)
 
-                    t_logits = teacher(tokens).logits
-                    s_logits = student(tokens).logits
+                        t_logits = teacher(tokens).logits
+                        s_logits = student(tokens).logits
 
-                    log_t = F.log_softmax(t_logits.float(), dim=-1)
-                    log_s = F.log_softmax(s_logits.float(), dim=-1)
-                    kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1).sum()
+                        log_t = F.log_softmax(t_logits.float(), dim=-1)
+                        log_s = F.log_softmax(s_logits.float(), dim=-1)
+                        kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1).sum()
 
-                    total_kl += kl.item()
-                    n_tokens += tokens.shape[1]
+                        total_kl += kl.item()
+                        n_tokens += tokens.shape[1]
+                else:
+                    # Fallback: synthetic prompts
+                    prompts = [
+                        "The capital of France is",
+                        "In quantum mechanics, the uncertainty principle states that",
+                        "To implement a binary search tree in Python,",
+                        "The mitochondria is the powerhouse of the",
+                        "According to the second law of thermodynamics,",
+                    ]
+                    for prompt in prompts:
+                        tokens = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
+                        if tokens.shape[1] < 2:
+                            continue
+                        t_logits = teacher(tokens).logits
+                        s_logits = student(tokens).logits
+                        log_t = F.log_softmax(t_logits.float(), dim=-1)
+                        log_s = F.log_softmax(s_logits.float(), dim=-1)
+                        kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1).sum()
+                        total_kl += kl.item()
+                        n_tokens += tokens.shape[1]
 
-            # Clean up
             del student, teacher
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

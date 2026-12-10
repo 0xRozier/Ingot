@@ -4,6 +4,9 @@ Greedy Code Search Strategy — flip codes to minimize reconstruction error.
 For each position, evaluates {-1, 0, +1} and keeps the value that minimizes
 the reconstruction error. Prioritizes positions with the largest current error.
 After flipping, re-runs scale optimization on affected groups.
+
+Supports checkpoint/resume: saves progress after each tensor to a checkpoint
+file in work_dir. On restart, skips already-processed tensors.
 """
 
 from __future__ import annotations
@@ -83,15 +86,39 @@ class GreedyCodesStrategy(BaseStrategy):
         if prev_delta is not None:
             prev_data = load_file(str(prev_delta))
 
+        # Checkpoint support: load existing progress
+        ckpt_path = work_dir / "checkpoint.safetensors"
         delta: dict[str, torch.Tensor] = {}
+        done_tensors: set[str] = set()
         total_flips = 0
         total_codes = 0
+
+        if ckpt_path.exists():
+            delta = dict(load_file(str(ckpt_path)))
+            done_tensors = {k.split(":")[0] for k in delta}
+            # Restore flip count from metadata file
+            meta_path = work_dir / "checkpoint_meta.txt"
+            if meta_path.exists():
+                for line in meta_path.read_text().splitlines():
+                    k, v = line.split("=", 1)
+                    if k == "total_flips":
+                        total_flips = int(v)
+                    elif k == "total_codes":
+                        total_codes = int(v)
+            logger.info(
+                "Resuming from checkpoint: {n} tensors done, {f} flips so far",
+                n=len(done_tensors), f=total_flips,
+            )
 
         for gname, hf_path in gguf_to_hf.items():
             if gname not in g.tensors:
                 continue
             tinfo = g.tensors[gname]
             if tinfo.ggml_type != 142:  # PQ2_0
+                continue
+
+            # Skip already checkpointed tensors
+            if gname in done_tensors:
                 continue
 
             # Resolve teacher weight (lazy-loaded)
@@ -231,8 +258,22 @@ class GreedyCodesStrategy(BaseStrategy):
             delta[f"{gname}:codes"] = codes.to(torch.int8)
             delta[f"{gname}:scales"] = scales
 
+            # Checkpoint: save after each tensor
+            save_file(delta, str(ckpt_path))
+            meta_path = work_dir / "checkpoint_meta.txt"
+            meta_path.write_text(f"total_flips={total_flips}\ntotal_codes={total_codes}\n")
+            logger.info("Checkpoint saved ({n} tensors)", n=len(delta) // 2)
+
+        # Final output
         out_path = work_dir / "delta_greedy_codes.safetensors"
         save_file(delta, str(out_path))
+
+        # Clean up checkpoint
+        if ckpt_path.exists():
+            ckpt_path.unlink()
+        meta_path = work_dir / "checkpoint_meta.txt"
+        if meta_path.exists():
+            meta_path.unlink()
 
         logger.info("Greedy search: {f} total flips across all tensors", f=total_flips)
 

@@ -39,6 +39,7 @@ class GreedyCodesStrategy(BaseStrategy):
         super().__init__(config)
         strat_cfg = config.get("strategies", {}).get("greedy_codes", {})
         self.max_flips_pct = strat_cfg.get("max_flips_pct", 0.02)
+        self.max_flips_cap = strat_cfg.get("max_flips_cap", 500_000)
         self.batch_size = strat_cfg.get("batch_size", 65536)
 
     async def run(
@@ -120,7 +121,7 @@ class GreedyCodesStrategy(BaseStrategy):
 
             out_dim, in_dim = codes.shape
             n_groups = in_dim // GROUP
-            max_flips = int(out_dim * in_dim * self.max_flips_pct)
+            max_flips = min(int(out_dim * in_dim * self.max_flips_pct), self.max_flips_cap)
             total_codes += out_dim * in_dim
 
             logger.info(
@@ -128,13 +129,18 @@ class GreedyCodesStrategy(BaseStrategy):
                 g=gname, o=out_dim, i=in_dim, m=max_flips,
             )
 
-            # Phase 1: Compute w_rotated in chunks to avoid peak memory spike
-            w_rotated = torch.empty(out_dim, in_dim, dtype=torch.float32)
+            # Phase 1: Compute w_rotated in chunks
+            # Use float16 for large tensors to stay within RAM (auto-promotes in math ops)
+            tensor_bytes = out_dim * in_dim * 4
+            store_dtype = torch.float16 if tensor_bytes > 1_000_000_000 else torch.float32
+            w_rotated = torch.empty(out_dim, in_dim, dtype=store_dtype)
             for rs in range(0, out_dim, ROW_CHUNK):
                 re = min(rs + ROW_CHUNK, out_dim)
-                w_rotated[rs:re] = fwht(teacher_w[rs:re].float() * signs_f, block)
+                w_rotated[rs:re] = fwht(teacher_w[rs:re].float() * signs_f, block).to(store_dtype)
             del teacher_w
             gc.collect()
+            if store_dtype == torch.float16:
+                logger.info("Using float16 storage for {g} ({mb:.0f}MB)", g=gname, mb=tensor_bytes/2/1e6)
 
             # Phase 2: Find top-K error positions in chunks (memory-bounded)
             n_candidates = min(out_dim * in_dim, max_flips * 3)

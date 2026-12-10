@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Awaitable
 
 import yaml
@@ -100,6 +102,13 @@ class BaseAgent(ABC):
         """Execute one iteration of the agent's work."""
 
     # ── helpers ───────────────────────────────────────────────
+
+    def ensure_ingot_paths(self) -> None:
+        """Add ingot/ and ingot/src/ to sys.path so upstream imports work."""
+        ingot_root = Path(self.config.get("paths", {}).get("ingot_repo", "ingot")).resolve()
+        for p in (str(ingot_root), str(ingot_root / "src")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
 
     def emit(self, event_name: str, **data: Any) -> None:
         """Publish an event on the bus."""

@@ -39,15 +39,26 @@ class ScoutAgent(BaseAgent):
         if state is None:
             return
 
-        pair_key = f"{self._family}:{self._quant}"
-        pair_state = state.get("pairs", {}).get(pair_key)
+        # API structure: competitions[] with family/quant/king
+        competitions = state.get("competitions", [])
+        pair_state = None
+        for comp in competitions:
+            if comp.get("family") == self._family and comp.get("quant") == self._quant:
+                pair_state = comp
+                break
+
         if not pair_state:
-            logger.warning("Pair {p} not found in API state", p=pair_key)
+            logger.warning(
+                "Competition {f}.{q} not found in API state",
+                f=self._family, q=self._quant,
+            )
             return
 
-        king_name = pair_state.get("king", {}).get("name", "")
-        king_kl = pair_state.get("king", {}).get("kl")
-        domain_kls = pair_state.get("king", {}).get("domain_kls", {})
+        king_info = pair_state.get("king", {})
+        king_name = king_info.get("name", "")
+        king_kl = king_info.get("score")
+        # Per-domain KLs are not in the state.json — they come from weak_spots analysis
+        domain_kls: dict[str, float] = {}
 
         if not king_name:
             logger.debug("No king yet for {p}", p=pair_key)

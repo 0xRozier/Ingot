@@ -30,6 +30,17 @@ def _ingot_path() -> str:
     return str(Path(__file__).resolve().parent.parent / "ingot")
 
 
+def _ingot_src_path() -> str:
+    return str(Path(__file__).resolve().parent.parent / "ingot" / "src")
+
+
+def _ensure_ingot_paths() -> None:
+    """Add both ingot/ and ingot/src/ to sys.path (idempotent)."""
+    for p in (_ingot_path(), _ingot_src_path()):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
 def _load_text_config(teacher_dir: Path):
     """Load text_config via AutoConfig — needed for linear_map/row_perm."""
     from transformers import AutoConfig
@@ -39,7 +50,7 @@ def _load_text_config(teacher_dir: Path):
 
 def _build_gguf_to_hf(text_config) -> dict[str, str]:
     """Build reversed map: gguf_tensor_name → hf_module_path (for folded linears only)."""
-    sys.path.insert(0, _ingot_path())
+    _ensure_ingot_paths()
     from miner.ternary.model import linear_map
     hf_to_gguf = linear_map(list(text_config.layer_types))
     return {gname: hf_path for hf_path, gname in hf_to_gguf.items()}
@@ -84,7 +95,7 @@ class ScaleOptimStrategy(BaseStrategy):
         prev_delta: Path | None,
         work_dir: Path,
     ) -> StrategyResult:
-        sys.path.insert(0, _ingot_path())
+        _ensure_ingot_paths()
         from miner.ternary.model import fwht, signs_for, read_pq2, row_perm
         from src.common.gguf.reader import read_header
 

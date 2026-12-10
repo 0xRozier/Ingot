@@ -80,7 +80,7 @@ class SubmitterAgent(BaseAgent):
 
     async def _submit(self, sub_id: int, model_path: str) -> None:
         """Execute the full submission pipeline."""
-        sys.path.insert(0, str(self._ingot_repo.resolve()))
+        self.ensure_ingot_paths()
         from miner.wallet import build_wallet, register
         from miner.submit import activate, fetch_credentials, upload, ready
 

@@ -193,7 +193,7 @@ class TrainerAgent(BaseAgent):
     async def _pack_delta(self, base_gguf: Path, delta_path: str, work_dir: Path) -> str | None:
         """Pack a safetensors delta back into a GGUF file."""
         try:
-            sys.path.insert(0, str(self._ingot_repo.resolve()))
+            self.ensure_ingot_paths()
             from safetensors.torch import load_file
             from miner.ternary.pack import pack
             from transformers import AutoConfig

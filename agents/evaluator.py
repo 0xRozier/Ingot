@@ -112,7 +112,7 @@ class EvaluatorAgent(BaseAgent):
     def _check_model(self, model_path: str) -> tuple[bool, str]:
         """Run ingot check-model validation."""
         try:
-            sys.path.insert(0, str(self._ingot_repo.resolve()))
+            self.ensure_ingot_paths()
             from miner.cli import check_model
             error = check_model(model_path, self._family, self._quant)
             if error is None:
@@ -126,7 +126,7 @@ class EvaluatorAgent(BaseAgent):
     def _smoke_test(self, model_path: str) -> float | None:
         """Run KL smoke test on eval data drawn from the upstream corpus."""
         try:
-            sys.path.insert(0, str(self._ingot_repo.resolve()))
+            self.ensure_ingot_paths()
             from miner.ternary.model import load_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
             import torch

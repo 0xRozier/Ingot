@@ -19,7 +19,7 @@ from safetensors.torch import save_file, load_file
 
 from strategies.base import BaseStrategy, StrategyResult
 from strategies.scale_optim import (
-    _ingot_path,
+    _ensure_ingot_paths,
     _load_text_config,
     _build_gguf_to_hf,
     _load_teacher_weights,
@@ -63,7 +63,7 @@ class GreedyCodesStrategy(BaseStrategy):
         prev_delta: Path | None,
         work_dir: Path,
     ) -> StrategyResult:
-        sys.path.insert(0, _ingot_path())
+        _ensure_ingot_paths()
         from miner.ternary.model import fwht, signs_for, read_pq2, row_perm
         from src.common.gguf.reader import read_header
 

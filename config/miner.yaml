@@ -1,0 +1,67 @@
+# Ingot Miner Configuration
+target:
+  family: qwen35_9b
+  quant: q2
+
+wallet:
+  coldkey: default
+  hotkey: miner0
+  network: finney
+  netuid: 97
+
+# Subnet API
+api:
+  state_url: https://theingot.ai/api/state.json
+  poll_interval_s: 300  # 5 minutes
+
+# Strategy pipeline (executed in order, each feeds into next)
+strategy_pipeline:
+  - scale_optim
+  - greedy_codes
+  - scale_optim
+  - layerwise_kd
+  - scale_optim
+
+# Strategy-specific settings
+strategies:
+  scale_optim: {}
+  greedy_codes:
+    max_flips_pct: 0.02       # max 2% of codes flipped
+    batch_size: 65536
+  layerwise_kd:
+    layers_per_pass: 4
+    lr: 0.001
+    steps_per_pass: 200
+    max_seq: 6144
+  gradient_train:
+    lr: 0.001
+    warmup_lr: 0.001
+    peak_lr: 0.01
+    warmup_steps: 100
+    total_steps: 400
+    flip_reg_lambda: 0.01
+    scales_only_steps: 20
+    checkpoint_every: 50
+    num_draws: 5
+    max_seq: 6144
+
+# Submission criteria
+submission:
+  safety_margin: 0.05   # 5% beyond the 3% required margin
+  min_smoke_samples: 50
+
+# GPU cloud provisioning
+gpu:
+  provider: runpod       # runpod | lambda
+  gpu_type: A100_80G
+  max_gpus: 8
+  max_hourly_cost: 20.0  # USD
+  auto_provision: false   # set true once confident
+
+# Paths
+paths:
+  data_dir: ./data
+  models_dir: ./models
+  checkpoints_dir: ./checkpoints
+  db_path: ./ingot_miner.db
+  ingot_repo: ./ingot

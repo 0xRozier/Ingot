@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ingot-miner"
+version = "0.1.0"
+description = "Autonomous multi-agent mining system for Bittensor Ingot SN97"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "safetensors>=0.4",
+    "transformers>=4.44",
+    "pyyaml>=6.0",
+    "loguru>=0.7",
+    "paramiko>=3.4",
+    "boto3>=1.34",
+    "aiohttp>=3.9",
+    "click>=8.1",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+ingot-miner = "daemon:main"
+ingot-cli = "cli:main"

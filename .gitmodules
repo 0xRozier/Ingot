@@ -1,0 +1,3 @@
+[submodule "ingot"]
+	path = ingot
+	url = https://github.com/DendriteLabs/ingot.git

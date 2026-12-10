@@ -8,6 +8,7 @@ After flipping, re-runs scale optimization on affected groups.
 
 from __future__ import annotations
 
+import gc
 import sys
 import time
 from pathlib import Path
@@ -23,8 +24,12 @@ from strategies.scale_optim import (
     _load_text_config,
     _build_gguf_to_hf,
     _load_teacher_weights,
+    _resolve_teacher_key,
     GROUP,
 )
+
+# Row-chunk size for memory-bounded operations
+ROW_CHUNK = 8192
 
 
 class GreedyCodesStrategy(BaseStrategy):
@@ -65,7 +70,7 @@ class GreedyCodesStrategy(BaseStrategy):
     ) -> StrategyResult:
         _ensure_ingot_paths()
         from miner.ternary.model import fwht, signs_for, read_pq2, row_perm
-        from src.common.gguf.reader import read_header
+        from common.gguf.reader import read_header
 
         g = read_header(base_gguf)
         text_config = _load_text_config(teacher_dir)
@@ -88,11 +93,9 @@ class GreedyCodesStrategy(BaseStrategy):
             if tinfo.ggml_type != 142:  # PQ2_0
                 continue
 
-            # Resolve teacher weight
-            teacher_key = hf_path + ".weight"
-            if teacher_key not in teacher_weights:
-                teacher_key = hf_path
-            if teacher_key not in teacher_weights:
+            # Resolve teacher weight (lazy-loaded)
+            teacher_key = _resolve_teacher_key(hf_path, teacher_weights)
+            if teacher_key is None:
                 logger.warning("No teacher weight for {g}", g=gname)
                 continue
 
@@ -111,9 +114,9 @@ class GreedyCodesStrategy(BaseStrategy):
                 if f"{gname}:scales" in prev_data:
                     scales = prev_data[f"{gname}:scales"]
 
-            # Hadamard rotation
+            # Hadamard rotation params
             block, signs = signs_for(g, gname)
-            w_rotated = fwht(teacher_w.float() * signs.float(), block)
+            signs_f = signs.float()
 
             out_dim, in_dim = codes.shape
             n_groups = in_dim // GROUP
@@ -125,20 +128,40 @@ class GreedyCodesStrategy(BaseStrategy):
                 g=gname, o=out_dim, i=in_dim, m=max_flips,
             )
 
-            # Compute per-position reconstruction error
-            codes_f = codes.float()
-            scales_expanded = scales.float().repeat_interleave(GROUP, dim=1)
-            reconstructed = codes_f * scales_expanded
-            errors = (w_rotated - reconstructed) ** 2
+            # Phase 1: Compute w_rotated in chunks to avoid peak memory spike
+            w_rotated = torch.empty(out_dim, in_dim, dtype=torch.float32)
+            for rs in range(0, out_dim, ROW_CHUNK):
+                re = min(rs + ROW_CHUNK, out_dim)
+                w_rotated[rs:re] = fwht(teacher_w[rs:re].float() * signs_f, block)
+            del teacher_w
+            gc.collect()
 
-            # Flatten, sort by error descending
-            flat_errors = errors.reshape(-1)
-            _, sorted_indices = torch.sort(flat_errors, descending=True)
+            # Phase 2: Find top-K error positions in chunks (memory-bounded)
+            n_candidates = min(out_dim * in_dim, max_flips * 3)
+            top_errors_list = []
+            top_indices_list = []
+            for rs in range(0, out_dim, ROW_CHUNK):
+                re = min(rs + ROW_CHUNK, out_dim)
+                c_chunk = codes[rs:re].float()
+                s_expanded = scales[rs:re].float().repeat_interleave(GROUP, dim=1)
+                err_chunk = (w_rotated[rs:re] - c_chunk * s_expanded) ** 2
+                flat = err_chunk.reshape(-1)
+                k = min(n_candidates, flat.numel())
+                vals, inds = torch.topk(flat, k)
+                # Convert chunk-local indices to global flat indices
+                top_errors_list.append(vals)
+                top_indices_list.append(inds + rs * in_dim)
+                del c_chunk, s_expanded, err_chunk, flat
 
-            # Process top candidates
+            # Merge top-K across chunks
+            all_errors = torch.cat(top_errors_list)
+            all_indices = torch.cat(top_indices_list)
+            _, sort_idx = torch.sort(all_errors, descending=True)
+            candidates = all_indices[sort_idx[:n_candidates]]
+            del all_errors, all_indices, top_errors_list, top_indices_list
+
+            # Phase 3: Flip loop — random access to w_rotated (kept in memory)
             flips = 0
-            candidates = sorted_indices[:min(len(sorted_indices), max_flips * 3)]
-
             for idx in candidates:
                 if flips >= max_flips:
                     break
@@ -155,7 +178,6 @@ class GreedyCodesStrategy(BaseStrategy):
 
                 best_code = current_code
                 best_err = float("inf")
-                best_scale = scales[row, grp].float()
 
                 for candidate in [-1, 0, 1]:
                     c_trial = c_slice.clone()
@@ -171,7 +193,6 @@ class GreedyCodesStrategy(BaseStrategy):
                     if err < best_err:
                         best_err = err
                         best_code = candidate
-                        best_scale = s_opt
 
                 if best_code != current_code:
                     codes[row, col] = best_code
@@ -185,17 +206,21 @@ class GreedyCodesStrategy(BaseStrategy):
             total_flips += flips
             logger.info("{g}: flipped {f} codes", g=gname, f=flips)
 
-            # Final global scale re-optimization for all groups
-            codes_f = codes.float()
-            for row in range(out_dim):
-                c_row = codes_f[row].reshape(n_groups, GROUP)
-                w_row = w_rotated[row].reshape(n_groups, GROUP)
-                ctc = (c_row * c_row).sum(dim=1)
-                ctw = (c_row * w_row).sum(dim=1)
+            # Phase 4: Final global scale re-optimization in chunks
+            for rs in range(0, out_dim, ROW_CHUNK):
+                re = min(rs + ROW_CHUNK, out_dim)
+                c_groups = codes[rs:re].float().reshape(re - rs, n_groups, GROUP)
+                w_groups = w_rotated[rs:re].reshape(re - rs, n_groups, GROUP)
+                ctc = (c_groups * c_groups).sum(dim=2)
+                ctw = (c_groups * w_groups).sum(dim=2)
                 nonzero = ctc > 1e-8
-                new_s = torch.zeros(n_groups)
+                new_s = torch.zeros(re - rs, n_groups)
                 new_s[nonzero] = ctw[nonzero] / ctc[nonzero]
-                scales[row, nonzero] = new_s[nonzero].half()
+                scales[rs:re][nonzero] = new_s[nonzero].half()
+                del c_groups, w_groups
+
+            del w_rotated, signs_f
+            gc.collect()
 
             delta[f"{gname}:codes"] = codes.to(torch.int8)
             delta[f"{gname}:scales"] = scales

@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.gguf
+*.safetensors
+ingot_miner.db
+logs/
+data/
+models/
+checkpoints/
+work/
+.env

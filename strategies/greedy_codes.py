@@ -90,24 +90,51 @@ class GreedyCodesStrategy(BaseStrategy):
         if prev_delta is not None:
             prev_data = load_file(str(prev_delta))
 
-        # Checkpoint support: load existing progress
-        ckpt_path = work_dir / "checkpoint.safetensors"
+        # Checkpoint support: per-tensor files in work_dir/ckpt/
+        # Each tensor saves to its own small file (~30-50MB) instead of
+        # rewriting one giant file (which was O(n²) total I/O).
+        ckpt_dir = work_dir / "ckpt"
+        ckpt_dir.mkdir(exist_ok=True)
         delta: dict[str, torch.Tensor] = {}
         done_tensors: set[str] = set()
         total_flips = 0
         total_codes = 0
 
-        if ckpt_path.exists():
-            delta = dict(load_file(str(ckpt_path)))
-            done_tensors = {k.split(":")[0] for k in delta}
-            meta_path = work_dir / "checkpoint_meta.txt"
-            if meta_path.exists():
-                for line in meta_path.read_text().splitlines():
-                    k, v = line.split("=", 1)
-                    if k == "total_flips":
-                        total_flips = int(v)
-                    elif k == "total_codes":
-                        total_codes = int(v)
+        # Also support legacy single-file checkpoint for migration
+        old_ckpt = work_dir / "checkpoint.safetensors"
+        if old_ckpt.exists():
+            legacy = load_file(str(old_ckpt))
+            # Split into per-tensor files
+            tensors_in_legacy = {k.split(":")[0] for k in legacy}
+            for tname in tensors_in_legacy:
+                per_file = ckpt_dir / f"{tname.replace('.', '_')}.safetensors"
+                if not per_file.exists():
+                    t_data = {f"{tname}:codes": legacy[f"{tname}:codes"],
+                              f"{tname}:scales": legacy[f"{tname}:scales"]}
+                    save_file(t_data, str(per_file))
+            del legacy
+            gc.collect()
+            old_ckpt.unlink()
+            logger.info("Migrated legacy checkpoint ({n} tensors)", n=len(tensors_in_legacy))
+
+        # Discover already-checkpointed tensors
+        meta_path = work_dir / "checkpoint_meta.txt"
+        for sf in ckpt_dir.glob("*.safetensors"):
+            ckpt_data = load_file(str(sf))
+            for k in ckpt_data:
+                done_tensors.add(k.split(":")[0])
+            delta.update(ckpt_data)
+            del ckpt_data
+
+        if meta_path.exists():
+            for line in meta_path.read_text().splitlines():
+                k, v = line.split("=", 1)
+                if k == "total_flips":
+                    total_flips = int(v)
+                elif k == "total_codes":
+                    total_codes = int(v)
+
+        if done_tensors:
             logger.info(
                 "Resuming from checkpoint: {n} tensors done, {f} flips so far",
                 n=len(done_tensors), f=total_flips,
@@ -193,21 +220,25 @@ class GreedyCodesStrategy(BaseStrategy):
             del w_rotated, signs_f
             gc.collect()
 
-            delta[f"{gname}:codes"] = codes.to(torch.int8)
+            codes_i8 = codes.to(torch.int8)
+            delta[f"{gname}:codes"] = codes_i8
             delta[f"{gname}:scales"] = scales
 
-            # Checkpoint after each tensor
-            save_file(delta, str(ckpt_path))
+            # Checkpoint: write only this tensor's data (~30-50MB, fast)
+            per_file = ckpt_dir / f"{gname.replace('.', '_')}.safetensors"
+            save_file({f"{gname}:codes": codes_i8, f"{gname}:scales": scales}, str(per_file))
             meta_path = work_dir / "checkpoint_meta.txt"
             meta_path.write_text(f"total_flips={total_flips}\ntotal_codes={total_codes}\n")
             logger.info("  Checkpoint saved ({n} tensors)", n=len(delta) // 2)
 
-        # Final output
+        # Final output — merge all per-tensor deltas
         out_path = work_dir / "delta_greedy_codes.safetensors"
         save_file(delta, str(out_path))
 
-        if ckpt_path.exists():
-            ckpt_path.unlink()
+        # Clean up checkpoint files
+        import shutil
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir)
         meta_path = work_dir / "checkpoint_meta.txt"
         if meta_path.exists():
             meta_path.unlink()

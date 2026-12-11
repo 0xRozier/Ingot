@@ -1,12 +1,16 @@
 """
 Greedy Code Search Strategy — flip codes to minimize reconstruction error.
 
-For each position, evaluates {-1, 0, +1} and keeps the value that minimizes
-the reconstruction error. Prioritizes positions with the largest current error.
-After flipping, re-runs scale optimization on affected groups.
+For each group, evaluates every position × {-1, 0, +1} to find the single
+flip that maximally reduces ||w_rotated - s*c||². Uses closed-form error:
+    err = ||w||² − (c·w)²/(c·c)
+so computing the error delta from changing one code is O(1) per group
+given precomputed base dot products.
 
-Supports checkpoint/resume: saves progress after each tensor to a checkpoint
-file in work_dir. On restart, skips already-processed tensors.
+Multi-pass: each pass finds the best flip per group (all groups in parallel),
+applies them all, then repeats until convergence or max_flips reached.
+
+Supports checkpoint/resume via work_dir/checkpoint.safetensors.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ class GreedyCodesStrategy(BaseStrategy):
         strat_cfg = config.get("strategies", {}).get("greedy_codes", {})
         self.max_flips_pct = strat_cfg.get("max_flips_pct", 0.02)
         self.max_flips_cap = strat_cfg.get("max_flips_cap", 500_000)
-        self.batch_size = strat_cfg.get("batch_size", 65536)
+        self.max_passes = strat_cfg.get("max_passes", 20)
 
     async def run(
         self,
@@ -96,7 +100,6 @@ class GreedyCodesStrategy(BaseStrategy):
         if ckpt_path.exists():
             delta = dict(load_file(str(ckpt_path)))
             done_tensors = {k.split(":")[0] for k in delta}
-            # Restore flip count from metadata file
             meta_path = work_dir / "checkpoint_meta.txt"
             if meta_path.exists():
                 for line in meta_path.read_text().splitlines():
@@ -117,11 +120,9 @@ class GreedyCodesStrategy(BaseStrategy):
             if tinfo.ggml_type != 142:  # PQ2_0
                 continue
 
-            # Skip already checkpointed tensors
             if gname in done_tensors:
                 continue
 
-            # Resolve teacher weight (lazy-loaded)
             teacher_key = _resolve_teacher_key(hf_path, teacher_weights)
             if teacher_key is None:
                 logger.warning("No teacher weight for {g}", g=gname)
@@ -129,20 +130,17 @@ class GreedyCodesStrategy(BaseStrategy):
 
             teacher_w = teacher_weights[teacher_key]
 
-            # Read codes/scales from GGUF, apply row perm to HF order
             codes, scales = read_pq2(base_gguf, g, gname)
             rp = row_perm(gname, text_config)
             if rp is not None:
                 codes, scales = codes[rp], scales[rp]
 
-            # Override with previous delta
             if prev_data is not None:
                 if f"{gname}:codes" in prev_data:
                     codes = prev_data[f"{gname}:codes"]
                 if f"{gname}:scales" in prev_data:
                     scales = prev_data[f"{gname}:scales"]
 
-            # Hadamard rotation params
             block, signs = signs_for(g, gname)
             signs_f = signs.float()
 
@@ -157,7 +155,6 @@ class GreedyCodesStrategy(BaseStrategy):
             )
 
             # Phase 1: Compute w_rotated in chunks
-            # Use float16 for large tensors to stay within RAM (auto-promotes in math ops)
             tensor_bytes = out_dim * in_dim * 4
             store_dtype = torch.float16 if tensor_bytes > 1_000_000_000 else torch.float32
             w_rotated = torch.empty(out_dim, in_dim, dtype=store_dtype)
@@ -167,74 +164,15 @@ class GreedyCodesStrategy(BaseStrategy):
             del teacher_w
             gc.collect()
             if store_dtype == torch.float16:
-                logger.info("Using float16 storage for {g} ({mb:.0f}MB)", g=gname, mb=tensor_bytes/2/1e6)
+                logger.info("  float16 storage ({mb:.0f}MB)", mb=tensor_bytes / 2 / 1e6)
 
-            # Phase 2: Find top-K error positions in chunks (memory-bounded)
-            n_candidates = min(out_dim * in_dim, max_flips * 3)
-            top_errors_list = []
-            top_indices_list = []
-            for rs in range(0, out_dim, ROW_CHUNK):
-                re = min(rs + ROW_CHUNK, out_dim)
-                c_chunk = codes[rs:re].float()
-                s_expanded = scales[rs:re].float().repeat_interleave(GROUP, dim=1)
-                err_chunk = (w_rotated[rs:re] - c_chunk * s_expanded) ** 2
-                flat = err_chunk.reshape(-1)
-                k = min(n_candidates, flat.numel())
-                vals, inds = torch.topk(flat, k)
-                # Convert chunk-local indices to global flat indices
-                top_errors_list.append(vals)
-                top_indices_list.append(inds + rs * in_dim)
-                del c_chunk, s_expanded, err_chunk, flat
-
-            # Merge top-K across chunks
-            all_errors = torch.cat(top_errors_list)
-            all_indices = torch.cat(top_indices_list)
-            _, sort_idx = torch.sort(all_errors, descending=True)
-            candidates = all_indices[sort_idx[:n_candidates]]
-            del all_errors, all_indices, top_errors_list, top_indices_list
-
-            # Phase 3: Flip loop — random access to w_rotated (kept in memory)
-            flips = 0
-            for idx in candidates:
-                if flips >= max_flips:
-                    break
-
-                row = idx.item() // in_dim
-                col = idx.item() % in_dim
-                grp = col // GROUP
-                grp_start = grp * GROUP
-                grp_end = grp_start + GROUP
-
-                current_code = codes[row, col].item()
-                w_slice = w_rotated[row, grp_start:grp_end]
-                c_slice = codes[row, grp_start:grp_end].float()
-
-                best_code = current_code
-                best_err = float("inf")
-
-                for candidate in [-1, 0, 1]:
-                    c_trial = c_slice.clone()
-                    c_trial[col - grp_start] = candidate
-
-                    ctc = (c_trial * c_trial).sum()
-                    if ctc < 1e-8:
-                        s_opt = torch.tensor(0.0)
-                    else:
-                        s_opt = (c_trial * w_slice).sum() / ctc
-
-                    err = ((w_slice - s_opt * c_trial) ** 2).sum().item()
-                    if err < best_err:
-                        best_err = err
-                        best_code = candidate
-
-                if best_code != current_code:
-                    codes[row, col] = best_code
-                    # Recompute scale for the whole group
-                    c_grp = codes[row, grp_start:grp_end].float()
-                    ctc = (c_grp * c_grp).sum()
-                    if ctc >= 1e-8:
-                        scales[row, grp] = ((c_grp * w_slice).sum() / ctc).half()
-                    flips += 1
+            # Phase 2+3: Multi-pass vectorized greedy flips
+            # Each pass finds the best single flip per group (all groups in parallel).
+            # Uses closed-form: err = ||w||² − (c·w)²/(c·c), so changing one code
+            # only requires updating two precomputed dot products per group.
+            flips = self._vectorized_flips(
+                codes, w_rotated, out_dim, in_dim, n_groups, max_flips,
+            )
 
             total_flips += flips
             logger.info("{g}: flipped {f} codes", g=gname, f=flips)
@@ -243,7 +181,7 @@ class GreedyCodesStrategy(BaseStrategy):
             for rs in range(0, out_dim, ROW_CHUNK):
                 re = min(rs + ROW_CHUNK, out_dim)
                 c_groups = codes[rs:re].float().reshape(re - rs, n_groups, GROUP)
-                w_groups = w_rotated[rs:re].reshape(re - rs, n_groups, GROUP)
+                w_groups = w_rotated[rs:re].float().reshape(re - rs, n_groups, GROUP)
                 ctc = (c_groups * c_groups).sum(dim=2)
                 ctw = (c_groups * w_groups).sum(dim=2)
                 nonzero = ctc > 1e-8
@@ -258,17 +196,16 @@ class GreedyCodesStrategy(BaseStrategy):
             delta[f"{gname}:codes"] = codes.to(torch.int8)
             delta[f"{gname}:scales"] = scales
 
-            # Checkpoint: save after each tensor
+            # Checkpoint after each tensor
             save_file(delta, str(ckpt_path))
             meta_path = work_dir / "checkpoint_meta.txt"
             meta_path.write_text(f"total_flips={total_flips}\ntotal_codes={total_codes}\n")
-            logger.info("Checkpoint saved ({n} tensors)", n=len(delta) // 2)
+            logger.info("  Checkpoint saved ({n} tensors)", n=len(delta) // 2)
 
         # Final output
         out_path = work_dir / "delta_greedy_codes.safetensors"
         save_file(delta, str(out_path))
 
-        # Clean up checkpoint
         if ckpt_path.exists():
             ckpt_path.unlink()
         meta_path = work_dir / "checkpoint_meta.txt"
@@ -283,3 +220,111 @@ class GreedyCodesStrategy(BaseStrategy):
             codes_flipped=total_flips,
             metadata={"total_codes": total_codes},
         )
+
+    def _vectorized_flips(
+        self,
+        codes: torch.Tensor,
+        w_rotated: torch.Tensor,
+        out_dim: int,
+        in_dim: int,
+        n_groups: int,
+        max_flips: int,
+    ) -> int:
+        """Multi-pass vectorized greedy code flipping.
+
+        Each pass evaluates all 128 positions × 3 candidates per group
+        simultaneously using precomputed dot products. Finds the single
+        best flip per group, applies all of them, then repeats.
+
+        For a 4096×4096 tensor (~131K groups), each pass takes ~1-2 seconds.
+        """
+        flips = 0
+
+        for pass_num in range(1, self.max_passes + 1):
+            if flips >= max_flips:
+                break
+
+            pass_flips = 0
+
+            for rs in range(0, out_dim, ROW_CHUNK):
+                if flips + pass_flips >= max_flips:
+                    break
+                re = min(rs + ROW_CHUNK, out_dim)
+                chunk_rows = re - rs
+                chunk_N = chunk_rows * n_groups
+
+                # Reshape to [num_groups_in_chunk, GROUP]
+                c = codes[rs:re].float().reshape(chunk_N, GROUP)
+                w = w_rotated[rs:re].float().reshape(chunk_N, GROUP)
+
+                # Precompute base dot products per group
+                ww = (w * w).sum(1)        # [cN] — ||w||² per group
+                ctc_base = (c * c).sum(1)  # [cN] — c·c per group
+                ctw_base = (c * w).sum(1)  # [cN] — c·w per group
+
+                # Current error: ||w||² − (c·w)²/(c·c)
+                current_err = ww - torch.where(
+                    ctc_base > 1e-8,
+                    ctw_base ** 2 / ctc_base.clamp(min=1e-8),
+                    torch.zeros_like(ww),
+                )
+
+                # Find the best single flip per group.
+                # For position j with candidate v:
+                #   ctc_trial = ctc_base − c[j]² + v²
+                #   ctw_trial = ctw_base − c[j]·w[j] + v·w[j]
+                #   trial_err = ww − ctw_trial²/ctc_trial
+                #   reduction  = current_err − trial_err
+                best_red = torch.zeros(chunk_N)
+                best_pos = torch.zeros(chunk_N, dtype=torch.long)
+                best_val = torch.zeros(chunk_N, dtype=torch.int8)
+
+                for j in range(GROUP):
+                    c_j = c[:, j]      # [cN]
+                    w_j = w[:, j]      # [cN]
+                    cj_sq = c_j * c_j  # c[j]²
+                    cj_wj = c_j * w_j  # c[j]·w[j]
+
+                    for v in (-1, 0, 1):
+                        ctc_t = ctc_base - cj_sq + (v * v)
+                        ctw_t = ctw_base - cj_wj + v * w_j
+                        trial_err = ww - torch.where(
+                            ctc_t > 1e-8,
+                            ctw_t ** 2 / ctc_t.clamp(min=1e-8),
+                            torch.zeros_like(ww),
+                        )
+                        red = current_err - trial_err
+
+                        improved = red > best_red + 1e-12
+                        best_red[improved] = red[improved]
+                        best_pos[improved] = j
+                        best_val[improved] = v
+
+                # Apply improvements (capped at remaining budget)
+                improved_mask = best_red > 1e-12
+                improved_idx = improved_mask.nonzero(as_tuple=True)[0]
+
+                if len(improved_idx) > 0:
+                    remaining = max_flips - flips - pass_flips
+                    if len(improved_idx) > remaining:
+                        _, top_k = best_red[improved_idx].topk(remaining)
+                        improved_idx = improved_idx[top_k]
+
+                    # Map group indices back to (row, col) in the codes tensor
+                    g_row = improved_idx // n_groups
+                    g_grp = improved_idx % n_groups
+                    final_rows = (rs + g_row).long()
+                    final_cols = (g_grp * GROUP + best_pos[improved_idx]).long()
+
+                    codes[final_rows, final_cols] = best_val[improved_idx]
+                    pass_flips += len(improved_idx)
+
+                del c, w, ww, ctc_base, ctw_base, current_err
+
+            flips += pass_flips
+            logger.info("  Pass {p}: {f} flips (total: {t})", p=pass_num, f=pass_flips, t=flips)
+
+            if pass_flips == 0:
+                break
+
+        return flips

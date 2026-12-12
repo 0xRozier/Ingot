@@ -9,6 +9,37 @@ Battre le roi actuel sur le subnet Bittensor Ingot (SN97) en produisant un modè
 - **Format** : GGUF PQ2_0 — codes {-1, 0, +1} + scales FP16 par groupe de 128 poids
 - **Métrique** : KL divergence mesurée sur ~1760 samples couvrant 12 domaines NLP
 - **Marge requise** : 3% de mieux que le roi (on vise 8% pour la sécurité)
+- **Roi actuel** : KL = 0.0565 (genesis)
+
+## Découverte clé
+
+> **L'optimisation per-tensor/per-layer ne fonctionne pas sur un modèle déjà entraîné end-to-end.**
+>
+> Le genesis GGUF est le produit d'un training joint (8×A100, FSDP2). Les erreurs de quantization sont corrélées entre couches et se compensent partiellement. Toute optimisation indépendante par tenseur ou par groupe de couches **détruit ces patterns de compensation** et dégrade le KL global, même si les métriques locales (MSE par tenseur, hidden state MSE par couche) s'améliorent.
+
+Voir `RESULTS.md` pour le détail des expériences.
+
+## Stratégies testées
+
+| Stratégie | Statut | Résultat | Verdict |
+|-----------|--------|----------|---------|
+| **Scale Optim** | Done | MSE/tenseur ↓ mais KL global ↑ 3x | Per-tensor, casse les corrélations |
+| **Greedy Codes** | Done | 2.6M codes flippés, MSE ↓ mais KL ↑ 3x | Per-tensor, même problème |
+| **Layerwise KD** | Done | 61k codes flippés, hidden state MSE ↓ mais KL ↑ 35% | Per-layer, ne capture pas les interactions end-to-end |
+| **Gradient Train** | Non testé | — | Nécessite 8×A100 + FSDP2, budget insuffisant |
+
+## Ce qui fonctionnerait
+
+1. **Training end-to-end KL** à partir du genesis comme initialisation :
+   - Utiliser le pipeline upstream (`miner.ternary.train`) avec `torchrun` + FSDP2
+   - LR très conservateur, peu de steps, checkpoint fréquent + rollback
+   - Hardware : 8×A100 80GB (~$15-25/h sur Lium)
+   - **Bloquant** : budget restant ~$13.50
+
+2. **Data-centric** : même pipeline que les mineurs compétitifs, mais avec meilleur data :
+   - Cibler les weak spots du roi (domaines où il performe le moins bien)
+   - Augmenter le dataset d'entraînement
+   - Mieux sélectionner les prompts via `teacher_data --draw`
 
 ## Architecture
 
@@ -26,111 +57,83 @@ Scout ──king_changed──> Data Agent ──data_ready──> Trainer
                                                  Submitter ──> Experiment Tracker
 ```
 
-**Orchestrator** : machine d'état `SCOUT → DATA → TRAIN → EVAL → SUBMIT → WAIT`.
-
-## 4 stratégies de training
-
-| Stratégie | Principe | Temps | Hardware |
-|-----------|----------|-------|----------|
-| **Scale Optim** | `s* = (c^T @ w_rotated) / (c^T @ c)` — solution fermée, zéro training | ~10 min | CPU |
-| **Greedy Codes** | Flip les codes avec la plus grande erreur, re-optimise les scales | 1-2h | 1 GPU |
-| **Layerwise KD** | Distillation couche par couche (groupes de 4), évite le vanishing gradient | 4-8h | 8 GPU |
-| **Gradient Train** | Training end-to-end amélioré avec flip regularization, rollback, per-layer LR | 2-6h | 8 GPU |
-
-**Pipeline par défaut** : scale_optim → greedy_codes → scale_optim → layerwise_kd → scale_optim
-
 ## Structure du projet
 
 ```
-ingot-miner/
+Ingot/
 ├── ingot/                       # git submodule DendriteLabs/ingot
 ├── config/miner.yaml            # Configuration principale
-├── agents/                      # 7 agents (orchestrator, scout, data, trainer, evaluator, submitter, tracker)
-├── strategies/                  # 4 stratégies + composite + base interface
-├── infra/                       # GPU cloud (RunPod/Lambda), SSH, cost tracking
+├── agents/                      # 7 agents
+├── strategies/                  # scale_optim, greedy_codes, layerwise_kd, gradient_train
+├── infra/                       # GPU cloud, SSH, cost tracking
 ├── db/                          # SQLite schema + store
+├── work/                        # Scripts de lancement pod (gitignored sauf scripts clés)
 ├── daemon.py                    # Point d'entrée asyncio
-└── cli.py                       # CLI manuelle (status, check-king, run-strategy, submit)
+└── cli.py                       # CLI manuelle
 ```
 
 ## Ce qui est fait
 
-- [x] Structure complète du projet (22 fichiers)
+- [x] Structure complète du projet
 - [x] Submodule `ingot` (DendriteLabs/ingot)
 - [x] 7 agents avec event bus async et persistance SQLite
 - [x] 4 stratégies de training + composite
-- [x] Mapping exact des tenseurs GGUF ↔ HF via `linear_map()` upstream
-- [x] Rotation Hadamard et permutations de lignes correctement intégrées
-- [x] Infrastructure cloud (RunPod/Lambda API, SSH runner, cost tracker)
-- [x] CLI avec commandes manuelles
-- [x] DB schema (experiments, king_history, submissions, agent_state)
+- [x] Mapping exact des tenseurs GGUF ↔ HF (201 tenseurs, vérifié)
+- [x] Rotation Hadamard et permutations intégrées
+- [x] Téléchargement genesis GGUF + teacher BF16
+- [x] Scale optim sur genesis (CPU, ~10 min)
+- [x] Greedy codes sur genesis (CPU, vectorisé avec checkpoints)
+- [x] Pack delta en GGUF + validation round-trip (identity test byte-identical)
+- [x] Eval KL via eval_smoke.py sur pod GPU (2×A6000, Lium)
+- [x] Layerwise KD rewrite (single-GPU memory efficient, A6000 45GB)
+- [x] Quick eval script (single-GPU, séquentiel)
+- [x] Infrastructure Lium (rsync, ssh, pod management)
 
 ## Ce qu'il reste à faire
 
-### Priorité 1 — Validation locale (sans GPU, sans registration)
+### Option A — Training end-to-end (si budget disponible)
 
-- [ ] **Télécharger les modèles** :
-  - Genesis GGUF : `dendriteholdings/Ingot-genesis-9B-Q2` (rev `d3e7f1e`)
-  - Teacher BF16 : `Qwen/Qwen3.5-9B` (rev `c202236`)
-- [ ] **Tester scale_optim** sur le genesis GGUF → vérifier que l'erreur de reconstruction diminue
-- [ ] **Pack le delta** dans un GGUF avec `miner.ternary.pack`
-- [ ] **Valider** avec `ingot check-model --family qwen35_9b --quant q2`
-- [ ] **Mesurer le KL** localement : charger student + teacher, tirer des samples du corpus eval, calculer KL(teacher || student)
+- [ ] Obtenir accès à 8×A100 80GB (~$15-25/h)
+- [ ] Adapter `miner.ternary.train` pour fine-tune depuis genesis
+- [ ] Préparer dataset diversifié (wikitext + domaines faibles du roi)
+- [ ] Lancer training avec LR conservateur + rollback
+- [ ] Evaluer et soumettre si KL < 0.0548
 
-### Priorité 2 — Stratégies GPU
+### Option B — Soumission directe (si on trouve une autre approche)
 
-- [ ] Tester greedy_codes sur le genesis (1 GPU)
-- [ ] Tester layerwise_kd (8 GPU)
-- [ ] Tester gradient_train amélioré (8 GPU)
-- [ ] Mesurer le KL après chaque étape du pipeline composite
-
-### Priorité 3 — Soumission
-
-- [ ] Créer un wallet Bittensor (coldkey/hotkey)
-- [ ] Register sur SN97 (burn TAO)
-- [ ] Configurer les API keys (RunPod, etc.) dans `.env`
-- [ ] Soumettre quand le KL est 8%+ meilleur que le roi
-
-### Priorité 4 — Automatisation
-
-- [ ] Activer `gpu.auto_provision: true` une fois les stratégies validées
-- [ ] Lancer `daemon.py` en mode autonome
-- [ ] Monitorer via `cli.py status`
-
-## Évaluation locale (sans registration)
-
-Tout est reproductible en local — la registration n'est nécessaire que pour soumettre :
-
-1. Le corpus eval est public sur HuggingFace (`dendriteholdings/ingot_dataset`)
-2. Le teacher est public (`Qwen/Qwen3.5-9B` à revision fixée)
-3. La métrique est `KL(teacher || student)` sur les answer tokens
-4. Les outils upstream (`teacher_data --draw`, `weak_spots`, `numerics_check`) fonctionnent sans registration
+- [ ] Créer wallet Bittensor + register SN97
+- [ ] Soumettre quand KL battu de 3%+
 
 ## Points critiques
 
-- **Base Hadamard** : toute reconstruction transforme le teacher avec `fwht(w * signs, block)`
-- **Permutations de lignes** : les couches gated-deltanet utilisent un ordre de têtes différent (`row_perm()`)
-- **Transforms small tensors** : norms = `1+w`, ssm_a = `-exp(A_log)`, conv avec dim supprimée
+- **Base Hadamard** : `fwht(w * signs, block)` pour toute reconstruction
+- **Permutations de lignes** : gated-deltanet utilise `row_perm()` différent
+- **Transforms** : norms = `1+w`, ssm_a = `-exp(A_log)`, conv avec dim supprimée
 - **Dedup = hash** : tout changement byte-level passe
-- **1 hotkey = 1 soumission** : ne soumettre que quand la confiance est haute
+- **Inter-layer cancellation** : le genesis est un optimum local difficile à améliorer par optimisation locale
 
 ## Commandes utiles
 
 ```bash
-# Lancer le daemon complet
-python daemon.py
-
-# Vérifier le statut
-python cli.py status
-
-# Surveiller le roi
-python cli.py check-king
-
-# Lancer une stratégie manuellement
+# Scale optim (CPU, local)
 python cli.py run-strategy scale_optim --base-gguf models/genesis/Ingot-genesis-9B-Q2.gguf
 
-# Lister les expériences
-python cli.py experiments --status completed
+# Greedy codes (CPU, local)
+python cli.py run-strategy greedy_codes --base-gguf models/genesis/Ingot-genesis-9B-Q2.gguf
+
+# Layerwise KD (GPU pod, A6000 45GB+)
+python work/run_layerwise_kd.py --gguf models/genesis/Ingot-genesis-9B-Q2.gguf \
+    --teacher /path/to/teacher --data work/train_data.jsonl --max-seq 1024 --layers-per-pass 2
+
+# Quick eval (single GPU, séquentiel)
+python work/quick_eval.py --challenger model.gguf --king genesis.gguf \
+    --teacher /path/to/teacher --data work/train_data.jsonl
+
+# Lium pod management
+lium ls --gpu A100 --count 1
+lium up <node-id> --ttl 8h
+lium exec <pod-id> 'nvidia-smi'
+lium rm <pod-id>
 ```
 
 ## Téléchargement des modèles

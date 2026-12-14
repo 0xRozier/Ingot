@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Canonical KL benchmark aligned with eval_smoke protocol.
+
+Computes KL(teacher || model) on answer tokens using pure PyTorch forward passes.
+No vLLM or llama-states needed. Models loaded sequentially for memory efficiency.
+
+Matches the official protocol:
+- Same tokenizer rendering (apply_chat_template)
+- Same KL direction: KL(teacher || model) = sum(p_teacher * (log_teacher - log_model))
+- Same aggregation: per-domain weighted by answer token count, domains by sample count
+- Same answer token scope: all answer tokens (len(answer) predictions)
+
+Usage:
+  # Sanity check: genesis vs genesis -> KL must be ~0
+  python work/canonical_eval.py --teacher models/teacher \
+    --king models/genesis --challenger models/genesis
+
+  # Eval a candidate against genesis
+  python work/canonical_eval.py --teacher models/teacher \
+    --king models/genesis --challenger work/layerwise_kd_run
+
+  # With custom samples
+  python work/canonical_eval.py --teacher models/teacher \
+    --king models/genesis --challenger work/out --data eval.jsonl --samples 20
+"""
+
+import argparse
+import gc
+import json
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ingot"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ingot" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+import torch.nn.functional as F
+from loguru import logger
+
+# ── Built-in prompts (same as eval_smoke.py) ───────────────────────────────
+
+BUILTIN_PROMPTS = [
+    "Explain in two sentences why the sky is blue.",
+    "Write a Python function that returns the n-th Fibonacci number.",
+    "What is 17 * 23? Show your steps.",
+    "Summarize the plot of Romeo and Juliet in one paragraph.",
+]
+
+
+@dataclass
+class Sample:
+    id: str
+    messages: list[dict[str, Any]]
+    domain: str = "general"
+    tools: list[dict[str, Any]] | None = None
+
+
+@dataclass
+class TokenizedSample:
+    sample: Sample
+    prompt: list[int]
+    answer: list[int]
+
+
+@dataclass
+class Sums:
+    """Matches eval_service.metrics.Sums: KL and top1 summed over a sample's answer tokens."""
+    predictions: int
+    kl: float = 0.0
+    top1: float = 0.0
+
+    @property
+    def kl_per_token(self) -> float:
+        return self.kl / max(self.predictions, 1)
+
+
+# ── Scoring (matches eval_service.run.by_domain) ───────────────────────────
+
+def by_domain(sums: list[tuple[str, Sums]]) -> float:
+    """Official aggregation: per-domain KL weighted by token count, domains by sample count."""
+    totals: dict[str, list[float]] = {}
+    for domain, s in sums:
+        t = totals.setdefault(domain, [0.0, 0.0, 0.0])
+        t[0] += s.kl
+        t[1] += s.predictions
+        t[2] += 1
+    n = sum(t[2] for t in totals.values())
+    if n == 0:
+        return float("inf")
+    return sum(t[2] / n * t[0] / max(t[1], 1) for t in totals.values())
+
+
+# ── Sample loading ──────────────────────────────────────────────────────────
+
+def load_samples(path: Path | None, n: int) -> list[Sample]:
+    if path is not None:
+        samples = []
+        with open(path) as f:
+            for line in f:
+                row = json.loads(line)
+                samples.append(Sample(
+                    id=row["id"],
+                    messages=row["messages"],
+                    domain=row.get("domain", "general"),
+                    tools=row.get("tools"),
+                ))
+        return samples[:n]
+    return [
+        Sample(f"s{i}", [{"role": "user", "content": BUILTIN_PROMPTS[i % len(BUILTIN_PROMPTS)]}])
+        for i in range(n)
+    ]
+
+
+def render(tokenizer: Any, sample: Sample) -> list[int]:
+    """Prompt token ids — same rendering as eval_smoke."""
+    text = tokenizer.apply_chat_template(
+        sample.messages, tools=sample.tools, tokenize=False, add_generation_prompt=True,
+    )
+    return tokenizer.encode(text, add_special_tokens=False)
+
+
+# ── Teacher answer generation ───────────────────────────────────────────────
+
+@torch.no_grad()
+def generate_answer(model: Any, prompt_ids: list[int], max_new: int, device: torch.device) -> list[int]:
+    """Greedy generation (deterministic). For canonical benchmark reproducibility."""
+    input_ids = torch.tensor([prompt_ids], device=device)
+    out = model.generate(
+        input_ids,
+        max_new_tokens=max_new,
+        do_sample=False,  # greedy for reproducibility
+        use_cache=True,
+    )
+    return out[0, len(prompt_ids):].tolist()
+
+
+# ── Logprobs computation ───────────────────────────────────────────────────
+
+@torch.no_grad()
+def get_answer_logprobs(
+    model: Any, prompt_ids: list[int], answer_ids: list[int], device: torch.device,
+) -> torch.Tensor:
+    """Log-probabilities at answer positions: [len(answer), vocab_size] in float32 on CPU.
+
+    Position i (0-indexed from first answer prediction) predicts answer_ids[i].
+    - Row 0: logprobs from the last prompt token, predicting answer[0]
+    - Row len(answer)-1: logprobs from answer[-2], predicting answer[-1]
+    """
+    full_ids = torch.tensor([prompt_ids + answer_ids], device=device)
+    logits = model(full_ids).logits  # [1, seq, vocab]
+    # positions predicting answer tokens: [len(prompt)-1, len(prompt)+len(answer)-1)
+    start = len(prompt_ids) - 1
+    end = start + len(answer_ids)
+    answer_logits = logits[0, start:end].float()  # [len(answer), vocab]
+    return F.log_softmax(answer_logits, dim=-1).cpu()
+
+
+# ── KL computation (matches eval_service.metrics.compare) ──────────────────
+
+def compute_kl(teacher_logprobs: torch.Tensor, model_logprobs: torch.Tensor) -> Sums:
+    """KL(teacher || model) summed over tokens. Same math as metrics.compare."""
+    teacher_p = teacher_logprobs.exp()
+    kl_per_token = (teacher_p * (teacher_logprobs - model_logprobs)).sum(dim=-1)  # [n_tokens]
+    top1 = (teacher_logprobs.argmax(-1) == model_logprobs.argmax(-1)).sum().item()
+    return Sums(
+        predictions=teacher_logprobs.shape[0],
+        kl=kl_per_token.sum().item(),
+        top1=float(top1),
+    )
+
+
+# ── Model loading helpers ──────────────────────────────────────────────────
+
+def load_teacher(teacher_dir: Path, device: torch.device) -> Any:
+    from transformers import AutoModelForCausalLM
+    logger.info("Loading teacher from {}", teacher_dir)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(teacher_dir), dtype=torch.bfloat16,
+    ).to(device).eval()
+    return model
+
+
+def load_student(model_dir: Path, teacher_dir: Path, device: torch.device) -> Any:
+    """Load a GGUF student or a safetensors model."""
+    gguf_files = list(model_dir.glob("*.gguf"))
+    if gguf_files:
+        from miner.ternary.model import load_model
+        logger.info("Loading GGUF student from {}", model_dir)
+        gguf = gguf_files[0]
+        model = load_model(gguf, teacher_dir, trainable=False, frozen_as="exact",
+                           compute_dtype=torch.bfloat16)
+        model.to(device).eval()
+        return model
+    else:
+        # Safetensors model (e.g., the teacher itself as a student for self-eval)
+        return load_teacher(model_dir, device)
+
+
+def unload(model: Any) -> None:
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# ── Main ────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description="Canonical KL benchmark")
+    p.add_argument("--teacher", type=Path, required=True, help="Teacher model dir")
+    p.add_argument("--king", type=Path, required=True, help="King model dir (safetensors or GGUF dir)")
+    p.add_argument("--challenger", type=Path, required=True, help="Challenger model dir")
+    p.add_argument("--data", type=Path, default=None, help="JSONL samples file")
+    p.add_argument("--samples", type=int, default=4, help="Number of samples")
+    p.add_argument("--max-answer", type=int, default=128, help="Max answer tokens for teacher")
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--out", type=Path, default=None, help="Output JSONL for per-sample records")
+    p.add_argument("--cache-dir", type=Path, default=Path("/tmp/canonical_eval_cache"),
+                   help="Dir for teacher answers + logprobs between phases")
+    args = p.parse_args()
+
+    device = torch.device(args.device)
+    logger.info("Device: {}, CUDA: {}", device, torch.cuda.is_available())
+    if torch.cuda.is_available():
+        logger.info("GPU: {}, VRAM: {:.1f} GB",
+                     torch.cuda.get_device_name(0),
+                     torch.cuda.get_device_properties(0).total_memory / 1e9)
+
+    # ── Load tokenizer ──
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(str(args.teacher))
+    logger.info("Tokenizer loaded, vocab_size={}", tokenizer.vocab_size)
+
+    # ── Load and render samples ──
+    samples = load_samples(args.data, args.samples)
+    logger.info("Loaded {} samples", len(samples))
+
+    # ── Phase 1: Teacher generates answers + computes logprobs ──
+    # Run in a subprocess so CUDA memory is fully released afterwards
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_meta = args.cache_dir / "meta.json"
+
+    if not cache_meta.exists():
+        logger.info("=== Phase 1: Teacher generation (subprocess) ===")
+        _run_teacher_phase(args, samples, tokenizer, device)
+    else:
+        logger.info("=== Phase 1: Using cached teacher answers from {} ===", args.cache_dir)
+
+    # Load cached teacher data
+    meta = json.loads(cache_meta.read_text())
+    tokenized: list[TokenizedSample] = []
+    teacher_logprobs_cache: list[torch.Tensor] = []
+
+    for entry in meta["samples"]:
+        sample = next(s for s in samples if s.id == entry["sample_id"])
+        ts = TokenizedSample(sample, entry["prompt"], entry["answer"])
+        tokenized.append(ts)
+        t_lp = torch.load(args.cache_dir / f"teacher_lp_{entry['sample_id']}.pt",
+                           weights_only=True)
+        teacher_logprobs_cache.append(t_lp)
+
+    logger.info("Loaded {} cached teacher samples", len(tokenized))
+
+    # ── Phase 2: Evaluate each model (in subprocess per model) ──
+    results: dict[str, list[tuple[str, Sums]]] = {}
+    records: list[dict[str, Any]] = []
+
+    for role, model_dir in [("king", args.king), ("challenger", args.challenger)]:
+        logger.info("=== Phase 2: Evaluating {} ({}) ===", role, model_dir)
+        role_sums = _run_student_phase(
+            role, model_dir, args.teacher, tokenized, teacher_logprobs_cache, device,
+        )
+        results[role] = role_sums
+
+        for i, ((domain, sums), ts) in enumerate(zip(role_sums, tokenized)):
+            logger.info("  {}: sample {} [{}]: KL/token={:.6f}, top1={:.3f}",
+                         role, ts.sample.id, domain,
+                         sums.kl_per_token,
+                         sums.top1 / max(sums.predictions, 1))
+            existing = next((r for r in records if r["sample_id"] == ts.sample.id), None)
+            if existing is None:
+                existing = {
+                    "sample_id": ts.sample.id,
+                    "domain": ts.sample.domain,
+                    "prompt_tokens": len(ts.prompt),
+                    "answer_tokens": len(ts.answer),
+                    "runs": {},
+                }
+                records.append(existing)
+            existing["runs"][role] = {
+                "kl": round(sums.kl / max(sums.predictions, 1), 7),
+                "top1_agreement": round(sums.top1 / max(sums.predictions, 1), 7),
+            }
+
+        kl = by_domain(role_sums)
+        logger.info(">>> {} KL = {:.6f}", role, kl)
+
+    # ── Results ──
+    logger.info("=" * 60)
+    logger.info("RESULTS:")
+    for role in ("king", "challenger"):
+        kl = by_domain(results[role])
+        logger.info("  {:12s} KL = {:.6f}", role, kl)
+
+    king_kl = by_domain(results["king"])
+    challenger_kl = by_domain(results["challenger"])
+
+    for margin in (0.03, 0.05, 0.10):
+        needed = margin * king_kl
+        won = king_kl - challenger_kl >= needed
+        logger.info("  margin={:.0%}: needed={:.6f}, delta={:.6f}, won={}",
+                     margin, needed, king_kl - challenger_kl, won)
+
+    if args.king == args.challenger:
+        delta = abs(king_kl - challenger_kl)
+        logger.info("  SELF-EVAL: delta={:.10f} (should be ~0)", delta)
+        if delta > 1e-6:
+            logger.warning("  WARNING: self-eval delta > 1e-6, something is wrong!")
+
+    if args.out:
+        args.out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+        logger.info("Per-sample records written to {}", args.out)
+    else:
+        for r in records:
+            print(json.dumps(r, ensure_ascii=False))
+
+
+def _run_teacher_phase(args, samples, tokenizer, device):
+    """Run teacher in a subprocess to guarantee full CUDA memory release."""
+    import subprocess, sys
+    result = subprocess.run(
+        [sys.executable, __file__, "--_teacher-phase",
+         str(args.teacher), str(args.cache_dir), str(args.max_answer),
+         str(args.device), str(args.data or ""), str(args.samples)],
+        capture_output=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"Teacher phase failed with exit code {result.returncode}")
+
+
+def _teacher_phase_main():
+    """Entry point for teacher subprocess."""
+    teacher_dir = Path(sys.argv[2])
+    cache_dir = Path(sys.argv[3])
+    max_answer = int(sys.argv[4])
+    device = torch.device(sys.argv[5])
+    data_path = Path(sys.argv[6]) if sys.argv[6] else None
+    n_samples = int(sys.argv[7])
+
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(str(teacher_dir))
+    samples = load_samples(data_path, n_samples)
+
+    teacher = load_teacher(teacher_dir, device)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_entries = []
+
+    for i, sample in enumerate(samples):
+        prompt = render(tokenizer, sample)
+        answer = generate_answer(teacher, prompt, max_answer, device)
+        logger.info("  Sample {}/{}: prompt={}, answer={}", i + 1, len(samples), len(prompt), len(answer))
+
+        if not answer:
+            continue
+
+        t_lp = get_answer_logprobs(teacher, prompt, answer, device)
+        torch.save(t_lp, cache_dir / f"teacher_lp_{sample.id}.pt")
+        meta_entries.append({
+            "sample_id": sample.id,
+            "prompt": prompt,
+            "answer": answer,
+            "domain": sample.domain,
+        })
+
+    (cache_dir / "meta.json").write_text(json.dumps({"samples": meta_entries}))
+    logger.info("Teacher phase done, {} samples cached", len(meta_entries))
+
+
+def _run_student_phase(role, model_dir, teacher_dir, tokenized, teacher_logprobs_cache, device):
+    """Evaluate a student model. Runs in-process (student is smaller than teacher)."""
+    model = load_student(model_dir, teacher_dir, device)
+    role_sums: list[tuple[str, Sums]] = []
+
+    for ts, t_lp in zip(tokenized, teacher_logprobs_cache):
+        m_lp = get_answer_logprobs(model, ts.prompt, ts.answer, device)
+        sums = compute_kl(t_lp, m_lp)
+        role_sums.append((ts.sample.domain, sums))
+
+    unload(model)
+    return role_sums
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--_teacher-phase":
+        _teacher_phase_main()
+    else:
+        main()

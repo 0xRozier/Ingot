@@ -8,7 +8,7 @@ Journal des expériences menées pour optimiser le modèle ternaire PQ2_0 sur SN
 - **Teacher** : Qwen/Qwen3.5-9B (BF16, 18 GB)
 - **KL du roi (genesis)** : 0.0565 (eval_smoke.py officiel), 0.075 (mesuré sur notre pod)
 - **Cible** : KL < 0.0548 (3% mieux que le roi)
-- **Budget GPU** : Lium (SN51), solde initial ~$17, restant ~$13.50
+- **Budget GPU** : Lium (SN51), solde initial ~$17, restant ~$13.30
 
 ---
 
@@ -123,6 +123,54 @@ La MSE des hidden states à chaque frontière de couche diminue, mais ça ne se 
 - Training : pod Lium `zesty-matrix-d6` (1×A6000 45GB, $0.67/h)
 - Eval : même pod, quick_eval.py séquentiel
 - Coût total : ~$1.00
+
+---
+
+## Benchmark canonique (P0)
+
+**Date** : 14 décembre 2026
+
+### Motivation
+
+Les expériences 1 et 2 utilisaient des méthodes d'évaluation différentes (eval_smoke.py pour l'exp 1, quick_eval.py ad hoc pour l'exp 2), rendant les résultats difficilement comparables. Avant d'investir plus de budget GPU, il fallait un benchmark canonique aligné exactement sur le protocole officiel du validateur.
+
+### Implémentation (`work/canonical_eval.py`)
+
+Benchmark en pure PyTorch qui reproduit exactement le protocole `eval_service` :
+- **Rendering** : `apply_chat_template` + `encode` identique à `eval_service.run._render()`
+- **Direction KL** : `KL(teacher || model) = sum(p_teacher * (log_teacher - log_model))`
+- **Agrégation** : per-domain pondéré par nombre de tokens, domaines pondérés par nombre de samples
+- **Scope** : tous les tokens de la réponse (len(answer) predictions)
+- **Modèles** : chargés séquentiellement (teacher en subprocess pour libérer la VRAM)
+
+### Validation : Self-eval (genesis vs genesis)
+
+| Métrique | King (genesis) | Challenger (genesis) |
+|----------|---------------|---------------------|
+| KL agrégé | 0.055488 | 0.055488 |
+| Delta | **0.0000000000** | — |
+
+Per-sample :
+
+| Sample | Prompt | KL/token | Top-1 agreement |
+|--------|--------|----------|-----------------|
+| s0 (sky is blue) | 21 tokens | 0.0452 | 95.3% |
+| s1 (fibonacci) | 22 tokens | 0.0389 | 92.2% |
+| s2 (17*23) | 24 tokens | 0.0662 | 93.8% |
+| s3 (romeo & juliet) | 23 tokens | 0.0716 | 96.1% |
+
+**Verdict** : Delta exactement 0, benchmark déterministe et correct.
+
+### Observations
+
+- Genesis KL = **0.0555** sur 4 prompts built-in, cohérent avec le KL officiel de 0.0565 sur 1760 samples
+- Top-1 agreement moyen : 94.3% — le modèle ternaire reproduit bien les prédictions du teacher
+- Le benchmark tourne sur RTX 4090 (24GB) en ~2 min grâce au subprocess pattern pour le teacher
+
+### Hardware
+
+- Pod Lium `calm-lion-ae` (1×RTX 4090 24GB, $0.33/h)
+- Coût total : ~$0.13
 
 ---
 

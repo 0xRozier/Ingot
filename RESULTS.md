@@ -128,7 +128,7 @@ La MSE des hidden states à chaque frontière de couche diminue, mais ça ne se 
 
 ## Benchmark canonique (P0)
 
-**Date** : 14 décembre 2026
+**Date** : 14–15 décembre 2026
 
 ### Motivation
 
@@ -142,8 +142,37 @@ Benchmark en pure PyTorch qui reproduit exactement le protocole `eval_service` :
 - **Agrégation** : per-domain pondéré par nombre de tokens, domaines pondérés par nombre de samples
 - **Scope** : tous les tokens de la réponse (len(answer) predictions)
 - **Modèles** : chargés séquentiellement (teacher en subprocess pour libérer la VRAM)
+- **Per-domain budgets** : `DOMAIN_MAX_ANSWER` applique les budgets tokens du validateur, cappés par `--max-answer`
+- **OOM guard** : `try/except torch.cuda.OutOfMemoryError` sur `get_answer_logprobs` et `generate_answer`
+- **Prompt filter** : skip les samples dont le prompt tokenisé > 8192 tokens
+- **On-demand loading** : les logprobs teacher sont chargés un par un pour éviter l'OOM RAM
 
-### Validation : Self-eval (genesis vs genesis)
+### Benchmark multi-domaines (`work/prepare_benchmark.py`)
+
+Script de préparation d'un sous-ensemble stratifié du dataset officiel `dendriteholdings/ingot_dataset` :
+- **Source** : Parquet HuggingFace, rev `6b1c916f`, split `chungus`
+- **Filtre** : line `9b` (qwen35_9b) + domaines des `DOMAIN_SHARES`
+- **Sampling** : ranking déterministe SHA256 (même algo que l'upstream `dataset.py._rank`)
+- **Output** : `eval_benchmark.jsonl` (120 samples) + `eval_holdout.jsonl` (30 samples), proportionnel aux domain shares
+
+Distribution (120 samples) :
+
+| Domaine | Samples | % |
+|---------|---------|---|
+| function_calling | 21 | 17.5 |
+| policy_tool_use | 15 | 12.5 |
+| instruction_following | 12 | 10 |
+| long_context | 12 | 10 |
+| math | 11 | 9.2 |
+| knowledge | 10 | 8.3 |
+| reasoning | 9 | 7.5 |
+| terminal | 9 | 7.5 |
+| date_time | 6 | 5 |
+| science_hard | 6 | 5 |
+| swe | 6 | 5 |
+| competitive_coding | 3 | 2.5 |
+
+### Validation initiale : Self-eval (4 prompts builtin)
 
 | Métrique | King (genesis) | Challenger (genesis) |
 |----------|---------------|---------------------|
@@ -159,18 +188,58 @@ Per-sample :
 | s2 (17*23) | 24 tokens | 0.0662 | 93.8% |
 | s3 (romeo & juliet) | 23 tokens | 0.0716 | 96.1% |
 
-**Verdict** : Delta exactement 0, benchmark déterministe et correct.
+### Validation multi-domaines (15 décembre)
+
+Eval sur `eval_benchmark.jsonl` avec `--max-answer 512` sur 1×A6000 45GB.
+
+42 samples skippés (prompt > 8192 tokens) → **78 samples évalués sur 10 domaines**.
+Domaines manquants : `swe` (0/6), `terminal` (0/9) — tous les prompts dépassent 8k tokens.
+`long_context` réduit à 1/12, `function_calling` à 13/21, `policy_tool_use` à 7/15.
+
+**Self-eval (teacher vs teacher)** : delta = 0.0000000000 — confirmé sur 78 samples multi-domaines.
+
+**Genesis baseline (genesis vs genesis)** :
+
+| Métrique | Valeur |
+|----------|--------|
+| **KL agrégé** | **0.1028** |
+| Self-eval delta | 0.0 exact |
+
+Per-domain breakdown :
+
+| Domaine | KL/token | Samples | Tokens |
+|---------|----------|---------|--------|
+| math | 0.0376 | 11 | 5632 |
+| date_time | 0.0661 | 6 | 3072 |
+| competitive_coding | 0.0675 | 3 | 1536 |
+| reasoning | 0.0675 | 9 | 4608 |
+| science_hard | 0.0759 | 6 | 3072 |
+| instruction_following | 0.0815 | 12 | 6144 |
+| function_calling | 0.1305 | 13 | 3627 |
+| policy_tool_use | 0.1432 | 7 | 1761 |
+| long_context | 0.1882 | 1 | 512 |
+| knowledge | 0.2077 | 10 | 5120 |
+
+### Analyse de l'écart avec l'officiel
+
+Notre KL (0.1028) vs officiel (0.0565) → **1.82x plus élevé**. Causes :
+1. **Domaines manquants** : `swe` et `terminal` (KL bas) sont absents car prompts > 8k tokens
+2. **`max_answer=512`** tronque les réponses → les tokens difficiles en fin de séquence sont sous-représentés
+3. **Sous-représentation** : `long_context` (1 sample au lieu de 12) a un KL élevé et pèse autant qu'un domaine complet dans l'agrégation
+
+Malgré l'écart en valeur absolue, le benchmark est **utilisable pour mesurer les deltas relatifs** entre genesis et un candidat sur les 10 domaines couverts.
 
 ### Observations
 
-- Genesis KL = **0.0555** sur 4 prompts built-in, cohérent avec le KL officiel de 0.0565 sur 1760 samples
-- Top-1 agreement moyen : 94.3% — le modèle ternaire reproduit bien les prédictions du teacher
-- Le benchmark tourne sur RTX 4090 (24GB) en ~2 min grâce au subprocess pattern pour le teacher
+- Genesis KL = **0.0555** sur 4 prompts built-in, cohérent avec le KL officiel de 0.0565
+- Genesis KL = **0.1028** sur 78 samples multi-domaines (10 domaines, `--max-answer 512`)
+- `knowledge` est le domaine le plus difficile (KL=0.2077), `math` le plus facile (KL=0.0376)
+- Top-1 agreement moyen : ~92% sur l'ensemble des domaines
 
 ### Hardware
 
-- Pod Lium `calm-lion-ae` (1×RTX 4090 24GB, $0.33/h)
-- Coût total : ~$0.13
+- Benchmark initial (4 prompts) : Pod Lium `calm-lion-ae` (1×RTX 4090 24GB, $0.33/h), coût ~$0.13
+- Benchmark multi-domaines : Pod Lium `noble-eagle-90` (1×A6000 45GB, $0.67/h), coût ~$0.60
 
 ---
 
@@ -352,7 +421,8 @@ Le training a réduit massivement le KL *sur les données d'entraînement* (0.59
 |-------|------|
 | Exp 1 (scale optim + greedy, eval pod) | ~$1.70 |
 | Exp 2 (layerwise KD) | ~$1.00 |
-| P0 (canonical benchmark) | ~$0.13 |
+| P0 (canonical benchmark, 4 prompts) | ~$0.13 |
+| P0 (benchmark multi-domaines, 78 samples) | ~$0.60 |
 | Exp 3 (e2e training, 2 pods + eval) | ~$2.84 |
-| **Total dépensé** | **~$5.67** |
-| **Solde Lium restant** | **~$11.33** |
+| **Total dépensé** | **~$6.27** |
+| **Solde Lium restant** | **~$9.85** |

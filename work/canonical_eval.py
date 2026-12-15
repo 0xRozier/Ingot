@@ -41,6 +41,25 @@ import torch
 import torch.nn.functional as F
 from loguru import logger
 
+# ── Per-domain answer budgets (from eval_service/config.py DOMAIN_MAX_TOKENS) ─
+
+DOMAIN_MAX_ANSWER = {
+    "function_calling": 4096,
+    "policy_tool_use": 4096,
+    "instruction_following": 12288,
+    "long_context": 4096,
+    "date_time": 8192,
+    "math": 8192,
+    "knowledge": 8192,
+    "science_hard": 12288,
+    "competitive_coding": 8192,
+    "reasoning": 12288,
+    "terminal": 4096,
+    "swe": 4096,
+}
+
+MAX_PROMPT_TOKENS = 8192  # skip samples whose prompt exceeds this
+
 # ── Built-in prompts (same as eval_smoke.py) ───────────────────────────────
 
 BUILTIN_PROMPTS = [
@@ -94,9 +113,30 @@ def by_domain(sums: list[tuple[str, Sums]]) -> float:
     return sum(t[2] / n * t[0] / max(t[1], 1) for t in totals.values())
 
 
+def per_domain_breakdown(sums: list[tuple[str, Sums]]) -> str:
+    """Format per-domain KL breakdown string."""
+    totals: dict[str, list[float]] = {}
+    for domain, s in sums:
+        t = totals.setdefault(domain, [0.0, 0.0, 0.0])
+        t[0] += s.kl
+        t[1] += s.predictions
+        t[2] += 1
+    parts = []
+    for domain in sorted(totals):
+        t = totals[domain]
+        kl = t[0] / max(t[1], 1)
+        parts.append(f"{domain}={kl:.4f} ({int(t[2])} samples, {int(t[1])} tokens)")
+    return ", ".join(parts)
+
+
 # ── Sample loading ──────────────────────────────────────────────────────────
 
-def load_samples(path: Path | None, n: int) -> list[Sample]:
+def load_samples(path: Path | None, n: int, tokenizer: Any = None) -> list[Sample]:
+    """Load samples from JSONL or use builtins.
+
+    When n=0 and path is given, loads all samples from the file.
+    If tokenizer is provided, skips samples whose prompt exceeds MAX_PROMPT_TOKENS.
+    """
     if path is not None:
         samples = []
         with open(path) as f:
@@ -108,10 +148,24 @@ def load_samples(path: Path | None, n: int) -> list[Sample]:
                     domain=row.get("domain", "general"),
                     tools=row.get("tools"),
                 ))
-        return samples[:n]
+        if n > 0:
+            samples = samples[:n]
+        # Filter by prompt length if tokenizer available
+        if tokenizer is not None:
+            before = len(samples)
+            filtered = []
+            for s in samples:
+                prompt_ids = render(tokenizer, s)
+                if len(prompt_ids) <= MAX_PROMPT_TOKENS:
+                    filtered.append(s)
+            skipped = before - len(filtered)
+            if skipped:
+                logger.warning("Skipped {} samples with prompt > {} tokens", skipped, MAX_PROMPT_TOKENS)
+            samples = filtered
+        return samples
     return [
         Sample(f"s{i}", [{"role": "user", "content": BUILTIN_PROMPTS[i % len(BUILTIN_PROMPTS)]}])
-        for i in range(n)
+        for i in range(max(n, 4))
     ]
 
 
@@ -304,8 +358,8 @@ def main():
     p.add_argument("--king", type=Path, required=True, help="King model dir (safetensors or GGUF dir)")
     p.add_argument("--challenger", type=Path, required=True, help="Challenger model dir")
     p.add_argument("--data", type=Path, default=None, help="JSONL samples file")
-    p.add_argument("--samples", type=int, default=4, help="Number of samples")
-    p.add_argument("--max-answer", type=int, default=128, help="Max answer tokens for teacher")
+    p.add_argument("--samples", type=int, default=None, help="Number of samples (default: all when --data given, 4 for builtins)")
+    p.add_argument("--max-answer", type=int, default=512, help="Global max answer tokens cap (per-domain budgets apply under this)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", type=Path, default=None, help="Output JSONL for per-sample records")
     p.add_argument("--cache-dir", type=Path, default=Path("/tmp/canonical_eval_cache"),
@@ -325,7 +379,9 @@ def main():
     logger.info("Tokenizer loaded, vocab_size={}", tokenizer.vocab_size)
 
     # ── Load and render samples ──
-    samples = load_samples(args.data, args.samples)
+    # Default: all samples when --data given, 4 for builtins
+    n_samples = args.samples if args.samples is not None else (0 if args.data else 4)
+    samples = load_samples(args.data, n_samples, tokenizer=tokenizer)
     logger.info("Loaded {} samples", len(samples))
 
     # ── Phase 1: Teacher generates answers + computes logprobs ──
@@ -335,24 +391,23 @@ def main():
 
     if not cache_meta.exists():
         logger.info("=== Phase 1: Teacher generation (subprocess) ===")
-        _run_teacher_phase(args, samples, tokenizer, device)
+        _run_teacher_phase(args, samples, tokenizer, device, n_samples)
     else:
         logger.info("=== Phase 1: Using cached teacher answers from {} ===", args.cache_dir)
 
-    # Load cached teacher data
+    # Load cached teacher metadata (logprobs loaded on-demand to avoid RAM OOM)
     meta = json.loads(cache_meta.read_text())
     tokenized: list[TokenizedSample] = []
-    teacher_logprobs_cache: list[torch.Tensor] = []
+    teacher_lp_paths: list[Path] = []
 
     for entry in meta["samples"]:
         sample = next(s for s in samples if s.id == entry["sample_id"])
         ts = TokenizedSample(sample, entry["prompt"], entry["answer"])
         tokenized.append(ts)
-        t_lp = torch.load(args.cache_dir / f"teacher_lp_{entry['sample_id']}.pt",
-                           weights_only=True)
-        teacher_logprobs_cache.append(t_lp)
+        safe_id = entry["sample_id"].replace("/", "_")
+        teacher_lp_paths.append(args.cache_dir / f"teacher_lp_{safe_id}.pt")
 
-    logger.info("Loaded {} cached teacher samples", len(tokenized))
+    logger.info("Found {} cached teacher samples", len(tokenized))
 
     # ── Phase 2: Evaluate each model (in subprocess per model) ──
     results: dict[str, list[tuple[str, Sums]]] = {}
@@ -361,7 +416,7 @@ def main():
     for role, model_dir in [("king", args.king), ("challenger", args.challenger)]:
         logger.info("=== Phase 2: Evaluating {} ({}) ===", role, model_dir)
         role_sums = _run_student_phase(
-            role, model_dir, args.teacher, tokenized, teacher_logprobs_cache, device,
+            role, model_dir, args.teacher, tokenized, teacher_lp_paths, device,
         )
         results[role] = role_sums
 
@@ -394,6 +449,7 @@ def main():
     for role in ("king", "challenger"):
         kl = by_domain(results[role])
         logger.info("  {:12s} KL = {:.6f}", role, kl)
+        logger.info("  Per-domain: {}", per_domain_breakdown(results[role]))
 
     king_kl = by_domain(results["king"])
     challenger_kl = by_domain(results["challenger"])
@@ -418,17 +474,23 @@ def main():
             print(json.dumps(r, ensure_ascii=False))
 
 
-def _run_teacher_phase(args, samples, tokenizer, device):
+def _run_teacher_phase(args, samples, tokenizer, device, n_samples):
     """Run teacher in a subprocess to guarantee full CUDA memory release."""
     import subprocess, sys
     result = subprocess.run(
         [sys.executable, __file__, "--_teacher-phase",
          str(args.teacher), str(args.cache_dir), str(args.max_answer),
-         str(args.device), str(args.data or ""), str(args.samples)],
+         str(args.device), str(args.data or ""), str(n_samples)],
         capture_output=False,
     )
     if result.returncode != 0:
         raise RuntimeError(f"Teacher phase failed with exit code {result.returncode}")
+
+
+def _max_answer_for(domain: str, global_cap: int) -> int:
+    """Per-domain answer budget capped by the global --max-answer."""
+    domain_budget = DOMAIN_MAX_ANSWER.get(domain, 4096)
+    return min(domain_budget, global_cap)
 
 
 def _teacher_phase_main():
@@ -442,7 +504,7 @@ def _teacher_phase_main():
 
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(str(teacher_dir))
-    samples = load_samples(data_path, n_samples)
+    samples = load_samples(data_path, n_samples, tokenizer=tokenizer)
 
     teacher = load_teacher(teacher_dir, device)
 
@@ -451,14 +513,27 @@ def _teacher_phase_main():
 
     for i, sample in enumerate(samples):
         prompt = render(tokenizer, sample)
-        answer = generate_answer(teacher, prompt, max_answer, device)
-        logger.info("  Sample {}/{}: prompt={}, answer={}", i + 1, len(samples), len(prompt), len(answer))
+        sample_max = _max_answer_for(sample.domain, max_answer)
+        try:
+            answer = generate_answer(teacher, prompt, sample_max, device)
+        except torch.cuda.OutOfMemoryError:
+            logger.warning("  OOM on sample {}/{} [{}], skipping", i + 1, len(samples), sample.id)
+            torch.cuda.empty_cache()
+            continue
+        logger.info("  Sample {}/{}: prompt={}, answer={} (max_answer={})",
+                     i + 1, len(samples), len(prompt), len(answer), sample_max)
 
         if not answer:
             continue
 
-        t_lp = get_answer_logprobs(teacher, prompt, answer, device)
-        torch.save(t_lp, cache_dir / f"teacher_lp_{sample.id}.pt")
+        try:
+            t_lp = get_answer_logprobs(teacher, prompt, answer, device)
+        except torch.cuda.OutOfMemoryError:
+            logger.warning("  OOM on logprobs for sample {}/{} [{}], skipping", i + 1, len(samples), sample.id)
+            torch.cuda.empty_cache()
+            continue
+        safe_id = sample.id.replace("/", "_")
+        torch.save(t_lp, cache_dir / f"teacher_lp_{safe_id}.pt")
         meta_entries.append({
             "sample_id": sample.id,
             "prompt": prompt,
@@ -470,14 +545,21 @@ def _teacher_phase_main():
     logger.info("Teacher phase done, {} samples cached", len(meta_entries))
 
 
-def _run_student_phase(role, model_dir, teacher_dir, tokenized, teacher_logprobs_cache, device):
-    """Evaluate a student model. Runs in-process (student is smaller than teacher)."""
+def _run_student_phase(role, model_dir, teacher_dir, tokenized, teacher_lp_paths, device):
+    """Evaluate a student model. Loads teacher logprobs on-demand to save RAM."""
     model = load_student(model_dir, teacher_dir, device)
     role_sums: list[tuple[str, Sums]] = []
 
-    for ts, t_lp in zip(tokenized, teacher_logprobs_cache):
-        m_lp = get_answer_logprobs(model, ts.prompt, ts.answer, device)
+    for ts, t_lp_path in zip(tokenized, teacher_lp_paths):
+        try:
+            m_lp = get_answer_logprobs(model, ts.prompt, ts.answer, device)
+        except torch.cuda.OutOfMemoryError:
+            logger.warning("  OOM on {} sample {} [{}], skipping", role, ts.sample.id, ts.sample.domain)
+            torch.cuda.empty_cache()
+            continue
+        t_lp = torch.load(t_lp_path, weights_only=True)
         sums = compute_kl(t_lp, m_lp)
+        del t_lp, m_lp
         role_sums.append((ts.sample.domain, sums))
 
     unload(model)

@@ -1,539 +1,475 @@
-# GPT.md --- Analyse des expérimentations Ingot et recommandations
+# GPT.md — Analyse technique et plan d’action Ingot SN97
 
-**Projet :** Ingot Miner --- Bittensor SN97\
-**Périmètre :** analyse de `PLAN.md` et `RESULTS.md` du dépôt
-`0xRozier/Ingot`\
-**Date de rédaction :** 12 décembre 2026
+**Mise à jour : 15 décembre 2026**  
+**Sources :** versions actuelles de `PLAN.md` et `RESULTS.md` du dépôt Ingot.
 
-> Ce document synthétise les résultats consignés dans le dépôt et
-> propose une feuille de route expérimentale. Les recommandations sont
-> des hypothèses à tester, pas des garanties d'amélioration.
+---
 
-## 1. Résumé exécutif
+# 1. Synthèse exécutive
 
-Deux familles d'optimisation ont été testées sur le Genesis Qwen3.5-9B
-Q2 :
+Le projet Ingot a franchi une étape d’ingénierie importante : le pipeline d’entraînement end-to-end fonctionne désormais sur une seule GPU A6000 de 45 Go.
 
-1.  **Optimisation locale per-tensor** : optimisation analytique des
-    scales, puis modifications greedy des codes ternaires.
-2.  **Layerwise Knowledge Distillation** : optimisation séquentielle de
-    groupes de couches avec une loss MSE sur les hidden states.
+Les dernières expérimentations ont permis de valider :
+- Le chargement progressif du modèle 9B.
+- L'entraînement single-GPU sans FSDP2.
+- La gestion mémoire avec BF16 et Adafactor.
+- La reprise d'entraînement depuis un checkpoint.
+- L'export des paramètres entraînés.
+- Le packing au format GGUF PQ2_0.
+- L'évaluation du modèle exporté.
 
-Dans les deux cas, les objectifs locaux se sont améliorés, mais la KL
-mesurée sur le modèle complet s'est dégradée. Le résultat le plus
-important est donc méthodologique :
+Cependant, **l'expérience 3 ne permet pas encore de battre Genesis**.
 
-**Une baisse de l'erreur de reconstruction des poids ou de la MSE des
-hidden states intermédiaires ne garantit pas une baisse de
-`KL(teacher || student)` en sortie du modèle.**
+Résultats de l'évaluation canonique :
 
-Les observations sont compatibles avec l'hypothèse que les erreurs de
-quantification et leurs compensations à travers les couches contribuent
-au bon comportement global du Genesis. Une optimisation locale peut
-détruire une partie de ces compensations.
+| Modèle | KL |
+|---|---:|
+| Genesis | 0,053752 |
+| Challenger | 0,054647 |
+| Écart challenger | +1,7 % |
 
-La priorité recommandée est de fiabiliser le benchmark, puis de tester
-une optimisation **end-to-end**, initialisée depuis le Genesis et guidée
-directement par la KL finale, tout en limitant les changements apportés
-au modèle.
+Le challenger est donc environ 1,7 % moins bon que Genesis.
 
-------------------------------------------------------------------------
+Le training partiel a pourtant réduit la KL held-out de son propre protocole de 0,5953 à 0,29217, soit une amélioration de 50,9 %.
 
-## 2. Contexte du projet
+Ces deux résultats ne sont pas directement comparables : les jeux de données et les protocoles d'évaluation sont différents. La réduction de la KL held-out ne démontre donc pas une amélioration généralisable.
 
-D'après `PLAN.md` :
+**Décision :** conserver le framework single-GPU, ne pas soumettre le challenger actuel et ne pas engager immédiatement une infrastructure multi-GPU coûteuse.
 
--   **Subnet :** Bittensor Ingot, SN97.
--   **Famille ciblée dans le plan :** `qwen35_9b:q2`.
--   **Teacher :** `Qwen/Qwen3.5-9B` en BF16.
--   **Student de départ :** Genesis GGUF PQ2_0, environ 2,3--2,4 Go
-    selon le document.
--   **Format :** GGUF PQ2_0, codes ternaires `{-1, 0, +1}` et scales
-    FP16 par groupes de 128 poids.
--   **Métrique cible :** `KL(teacher || student)` sur les answer tokens.
--   **Seuil de compétition mentionné dans le plan :** au moins 3 %
-    meilleur que le King ; objectif interne de 8 % pour conserver une
-    marge.
+La prochaine priorité est de renforcer le benchmark, puis de tester un entraînement couvrant les 201 tenseurs `PrismLinear`.
 
-L'architecture logicielle prévoit sept agents coordonnés par un event
-bus `asyncio`, avec persistance SQLite : Scout, Data Agent, Trainer,
-Evaluator, Submitter, Experiment Tracker et Orchestrator.
+---
 
-Les stratégies prévues dans le plan sont :
+# 2. Objectif et cadre technique
 
-  -----------------------------------------------------------------------
-  Stratégie               Principe                Ressource indiquée dans
-                                                  le plan
-  ----------------------- ----------------------- -----------------------
-  Scale Optim             Solution analytique     CPU
-                          pour les scales         
+L'objectif du miner est de battre le modèle Genesis/King du subnet Bittensor Ingot (SN97), en produisant un modèle quantifié au format GGUF PQ2_0.
 
-  Greedy Codes            Flip de codes ternaires 1 GPU indiqué,
-                          puis réoptimisation des expérience exécutée sur
-                          scales                  CPU
+| Élément | Valeur |
+|---|---|
+| Modèle cible | `qwen35_9b:q2` |
+| Teacher | `Qwen/Qwen3.5-9B` BF16 |
+| Modèle de départ | Genesis GGUF `Ingot-genesis-9B-Q2` |
+| Format | GGUF PQ2_0 |
+| Codes | {-1, 0, +1} |
+| Scales | FP16, groupes de 128 poids |
+| Métrique | KL(teacher \|\| miner) |
+| Référence officielle historique | KL ≈ 0,0565 |
+| Objectif annoncé | Au moins 3 % meilleur que le King |
+| Marge interne visée | 8 % |
 
-  Layerwise KD            Distillation par        8 GPU estimés dans le
-                          groupes de couches      plan
+Le gain relatif doit être calculé par rapport au Genesis évalué dans le même run, sur exactement les mêmes samples et avec le même protocole.
 
-  Gradient Train          Optimisation end-to-end 8 GPU estimés dans le
-                                                  plan
-  -----------------------------------------------------------------------
+Formule :
 
-Le pipeline initial envisagé est
-`scale_optim → greedy_codes → scale_optim → layerwise_kd → scale_optim`.
+`gain relatif = (KL_genesis - KL_candidat) / KL_genesis`
 
-------------------------------------------------------------------------
+Un gain positif signifie que le candidat est meilleur.
 
-## 3. Expérience 1 --- Scale Optim + Greedy Codes
+---
 
-### Hypothèse
+# 3. Historique des expérimentations
 
-Optimiser séparément les scales, puis modifier les codes ternaires qui
-réduisent le plus l'erreur de reconstruction par tenseur, devait réduire
-l'erreur de quantification et améliorer la KL globale.
+## Expérience 1 — Scale Optim + Greedy Codes
 
-### Protocole consigné
+**Résultat : échec malgré une amélioration de la MSE locale.**
 
-1.  Optimisation analytique des scales :
-    `s* = (cᵀ @ w_rotated) / (cᵀ @ c)`.
-2.  Greedy Codes : évaluation des flips ternaires et application des
-    modifications jugées les plus bénéfiques localement.
-3.  Repackaging du delta dans un GGUF via `miner.ternary.pack`.
-4.  Évaluation avec `eval_smoke.py`.
-
-### Résultats
-
-  Métrique                               Genesis             Challenger
-  ----------------------------------- ---------- ----------------------
-  KL (`eval_smoke.py`, pod 2×A6000)      0,07449                0,23178
-  Reconstruction MSE per-tensor         Baseline              Améliorée
-  Codes modifiés                             ---   Environ 2,6 M / 62 M
-  Scales négatives                           ---              77 / 62 M
-
-La KL du challenger est environ **3,11 fois** celle du Genesis sur cette
-évaluation, donc nettement moins bonne.
-
-### Contrôles effectués selon RESULTS.md
-
-Le journal indique que les causes suivantes ont été vérifiées et
-écartées :
-
--   Les scales négatives : seulement 77 cas sur environ 62 millions.
--   Le mapping des tenseurs : 201/201 tenseurs mappés.
--   Le packing : test d'identité byte-identical.
--   La reconstruction inverse : MSE per-tensor améliorée.
+Résultats :
+- Genesis : KL 0,07449.
+- Challenger : KL 0,23178.
+- Environ 2,6 millions de codes modifiés sur 62 millions.
+- Amélioration de la MSE de reconstruction per-tensor.
+- Mapping des 201 tenseurs vérifié.
+- Packing identity byte-identical.
+- Reconstruction inverse validée.
 
 ### Interprétation
 
-Le diagnostic proposé dans le journal est que l'optimisation
-indépendante des tenseurs détruit des corrélations d'erreurs entre
-couches. Le Genesis ayant été entraîné conjointement, certaines erreurs
-de quantification peuvent se compenser dans le passage complet du
-réseau.
+L'amélioration d'une métrique locale de reconstruction ne garantit pas une amélioration de la KL end-to-end.
 
-Cette interprétation est plausible et cohérente avec les résultats, mais
-elle doit être considérée comme une **hypothèse explicative**, pas comme
-une preuve formelle de la structure exacte des compensations.
+L'optimisation indépendante des tenseurs semble perturber les interactions et les compensations d'erreurs entre couches.
 
-**Conclusion pratique :** ne pas utiliser la baisse de MSE per-tensor
-comme critère de sélection d'un candidat. Toute modification doit être
-évaluée sur la métrique globale officielle.
+**Conclusion :** Scale Optim et Greedy Codes restent utiles comme outils de diagnostic, mais ne constituent pas une stratégie suffisante pour améliorer directement le modèle.
 
-------------------------------------------------------------------------
+## Expérience 2 — Layerwise Knowledge Distillation
 
-## 4. Expérience 2 --- Layerwise Knowledge Distillation
+**Résultat : dégradation de la KL globale.**
 
-### Hypothèse
+Résultats :
+- Quick eval sur 5 samples.
+- Séquence de 256 tokens.
+- Genesis : KL 0,636.
+- Challenger : KL 0,862.
+- Dégradation d'environ 35 %.
+- 61 597 codes modifiés.
+- Environ 90 % des modifications concentrées dans les groupes de couches 6–7 et 30–31.
 
-Optimiser des groupes de couches plutôt que chaque tenseur
-individuellement devait préserver davantage les interactions locales. La
-loss utilisée était une MSE entre hidden states du Teacher et du Student
-aux frontières des groupes.
-
-### Protocole consigné
-
--   Teacher BF16 et Student compact chargés sur GPU.
--   Groupes de deux couches consécutives.
--   Conversion des `PrismLinear` du groupe en paramètres entraînables
-    (latent float32 avec STE).
--   Forward Teacher pour obtenir les hidden states d'entrée et cibles du
-    groupe.
--   Forward Student limité au groupe considéré.
--   Loss : `MSE(normalize(h_student), normalize(h_target))`.
--   Adam, LR latent `0.02`, LR scale `1e-5`.
--   200 steps par groupe ; conservation du meilleur checkpoint selon la
-    MSE.
--   Reconversion en mode frozen avant de passer au groupe suivant.
-
-### Résultats
-
-  Métrique                                          Genesis   Challenger
-  ----------------------------------------------- --------- ------------
-  KL (`quick_eval.py`, 5 samples, séquence 256)       0,636        0,862
-  Codes modifiés                                        ---       61 597
-  Temps d'entraînement                                  ---   42 minutes
-
-La KL du challenger est environ **35,5 % supérieure** à celle du Genesis
-sur ce test rapide.
-
-Le journal rapporte une amélioration de la MSE des hidden states à
-chaque frontière de groupe, sans amélioration de la KL globale.
-
-### Répartition des flips
-
-Les groupes 6--7 et 30--31 concentrent environ 55 000 des 61 597 flips,
-soit près de 90 %.
-
-  Groupe de couches     Codes flippés
-  ------------------- ---------------
-  0--1                            133
-  2--3                             12
-  4--5                            524
-  6--7                       \~44 000
-  8--9                          1 158
-  10--11                        1 046
-  12--13                          855
-  14--15                          838
-  16--17                          593
-  18--19                        1 539
-  20--21                            6
-  22--23                           10
-  24--25                            0
-  26--27                          252
-  28--29                           96
-  30--31                       11 406
-
-Ces concentrations indiquent où l'optimiseur local a trouvé des
-modifications selon son objectif MSE. Elles ne démontrent pas que ces
-groupes sont ceux dont la modification améliorerait le plus la KL
-finale.
+La MSE des hidden states s'améliore aux frontières des groupes, mais la KL finale se dégrade.
 
 ### Interprétation
 
-Trois explications sont avancées dans RESULTS.md :
+Les hidden-state losses intermédiaires ne remplacent pas la KL des logits finaux.
 
-1.  La MSE des hidden states intermédiaires n'est pas la même fonction
-    objectif que `KL(logits_teacher || logits_student)`.
-2.  Les groupes sont optimisés séquentiellement : les modifications d'un
-    groupe changent le contexte dans lequel les groupes suivants sont
-    entraînés.
-3.  Les compensations d'erreurs entre groupes peuvent être perdues.
+L'optimisation de représentations intermédiaires peut améliorer localement le comportement d'un groupe de couches tout en dégradant le résultat global.
 
-**Conclusion pratique :** la distillation par groupes, avec la MSE
-intermédiaire comme objectif de sélection, n'a pas amélioré la métrique
-recherchée. Ne pas relancer cette stratégie à l'identique sans modifier
-la fonction objectif et le protocole de validation.
+**Conclusion :** la distillation layerwise avec MSE des hidden states ne doit plus être utilisée comme objectif principal d'optimisation.
 
-------------------------------------------------------------------------
+## Benchmark canonique — Self-eval
 
-## 5. Comparabilité des deux expériences : point de vigilance majeur
+Le script `work/canonical_eval.py` vise à reproduire le protocole de `eval_service` :
 
-Les chiffres de KL des deux expériences ne sont **pas directement
-comparables** :
+- Rendu via `apply_chat_template`.
+- Tokenisation cohérente.
+- Direction KL : `KL(teacher || model)`.
+- Agrégation pondérée.
+- Calcul sur les tokens de réponse.
+- Chargement séquentiel des modèles.
 
--   Expérience 1 : Genesis à `0,07449`, mesuré avec `eval_smoke.py` sur
-    le pod.
--   Expérience 2 : Genesis à `0,636`, mesuré avec `quick_eval.py`,
-    seulement 5 samples et une séquence de 256 tokens.
--   Le contexte indique aussi une valeur officielle Genesis de `0,0565`
-    dans `eval_smoke.py`.
+Le test Genesis contre Genesis retourne une différence exactement nulle.
 
-Ces écarts peuvent provenir des corpus, des samples, du masquage des
-answer tokens, de la longueur de séquence, du traitement des logits, de
-la précision numérique ou d'autres différences d'implémentation.
+C'est un contrôle logiciel important : le pipeline ne crée pas artificiellement un écart entre deux copies du même modèle.
 
-Il ne faut donc pas conclure que l'expérience 2 est plus ou moins
-mauvaise que l'expérience 1 en comparant simplement `0,862` à `0,23178`.
+### Limite
 
-### Action impérative : un benchmark canonique
+Ce test valide la cohérence interne du benchmark, mais ne démontre pas à lui seul une équivalence parfaite avec l'évaluation de production.
 
-Avant toute nouvelle campagne GPU, construire un évaluateur local aligné
-sur le protocole officiel :
+Il faut encore confronter ce benchmark à un ensemble représentatif de vrais samples du validateur.
 
--   Même revision du Teacher et du Genesis.
--   Même dataset et mêmes exemples.
--   Même ordre et même longueur des séquences.
--   Même définition du masque des answer tokens.
--   Même sens de la KL : `KL(teacher || student)`.
--   Même température et mêmes traitements des logits.
--   Même précision numérique et même stratégie d'agrégation.
--   Genesis et candidat évalués dans le même processus, sur les mêmes
-    batches.
+## Expérience 3 — End-to-End KL Training sur une GPU
 
-Pour chaque run, enregistrer les identifiants de révision, le hash des
-fichiers, la configuration, les seeds, le nombre de tokens évalués, la
-KL agrégée et, si possible, les KL par sample et par domaine.
+**Résultat : pipeline validé, amélioration canonique non obtenue.**
 
-Ajouter un test de référence : le Genesis évalué contre lui-même doit
-produire une KL nulle ou proche de zéro, selon la précision et les
-détails de l'implémentation.
+### Avancées d'ingénierie
 
-Ne jamais sélectionner un candidat à partir d'une métrique smoke ou d'un
-corpus d'entraînement. Le benchmark rapide sert à éliminer des candidats
-; la décision finale doit reposer sur le protocole officiel complet.
+Le pipeline single-GPU est désormais fonctionnel :
 
-------------------------------------------------------------------------
+- Progressive GPU offload loader pour charger le modèle 9B.
+- Environ 31 Go de RAM et une A6000 de 45 Go.
+- Entraînement sans FSDP2.
+- Couches gelées conservées en représentation exacte (`frozen_as="exact"`).
+- Mixed precision BF16.
+- Adafactor.
+- Gradient checkpointing.
+- Gradient accumulation.
+- Reprise depuis checkpoint validée.
+- Pipeline complet : entraînement → export → pack GGUF → canonical eval.
 
-## 6. Recommandation principale --- passer à une optimisation end-to-end
+Pic mémoire rapporté : 38,8 Go sur 45 Go.
 
-La prochaine hypothèse à tester est une optimisation end-to-end
-initialisée depuis le Genesis, avec une loss directement liée à la
-sortie du modèle.
+### Protocole d'entraînement
 
-### Objectif
+| Paramètre | Valeur |
+|---|---:|
+| Tenseurs entraînés | 32 sur 201 |
+| Couches full-attention | 8 sur 32 |
+| Paramètres latents | 469,8 millions |
+| Samples train | 468 |
+| Samples held-out | 32 |
+| Longueur maximale | 2048 |
+| Steps | 300 |
+| LR latent | 0,01 |
+| LR scales | 1e-5 |
+| Loss | KL(teacher \|\| student) |
 
-Minimiser :
+### Résultats held-out
 
-`L_KL = KL(P_teacher || P_student)`
+| Mesure | Départ | Fin |
+|---|---:|---:|
+| Held-out KL | 0,5953 | 0,29217 |
+| Amélioration | — | -50,9 % |
+| Codes déplacés | 0 | 1 337 |
 
-sur les positions de tokens et les exemples conformes au protocole
-Ingot.
+La réduction de KL held-out est importante.
 
-Le gradient doit traverser l'ensemble du modèle Student, afin que les
-modifications de différentes couches puissent être coordonnées.
+Cependant, après le step 100, la held-out KL passe d'environ 0,29477 à 0,29217 au step 300.
 
-### Approche expérimentale proposée
+Le gain supplémentaire sur les 200 steps additionnels est faible, environ 0,9 % relatif.
 
-1.  Initialiser strictement depuis le Genesis.
-2.  Conserver l'architecture et les contraintes de représentation PQ2_0
-    attendues à la soumission.
-3.  Utiliser une paramétrisation différentiable des codes/poids latents
-    (par exemple STE), en veillant à ce que le modèle exporté respecte
-    exactement le format cible.
-4.  Calculer la KL sur les logits finaux Teacher/Student et sur les
-    answer tokens attendus.
-5.  Commencer par un learning rate faible et peu de steps.
-6.  Sauvegarder fréquemment des checkpoints.
-7.  Réévaluer les checkpoints avec le benchmark canonique.
-8.  Ne conserver que les candidats qui améliorent la KL de validation,
-    puis confirmer avec l'évaluation complète.
+### Évaluation canonique
 
-### Grille initiale de tests
+| Modèle | KL |
+|---|---:|
+| Genesis | 0,053752 |
+| Challenger | 0,054647 |
+| Différence | +1,7 % |
 
-Les learning rates ci-dessous sont des points de départ expérimentaux,
-pas des valeurs garanties :
+Le challenger est donc environ 1,7 % moins bon que Genesis.
 
--   `1e-5`
--   `5e-6`
--   `1e-6`
--   `5e-7`
+### Limites identifiées
 
-Faire varier séparément le learning rate, le nombre de steps et les
-paramètres de régularisation. Éviter de lancer une grande recherche
-hyperparamétrique avant d'avoir un run end-to-end minimal reproductible.
+1. **Couverture partielle :** seuls 32 des 201 tenseurs ont été entraînés. Les 169 autres sont restés inchangés.
 
-### Préserver la proximité du Genesis
+2. **Modifications limitées :** seulement 1 337 codes ont été déplacés selon le rapport.
 
-Tester une régularisation qui limite les changements excessifs par
-rapport au Genesis :
+3. **Généralisation incertaine :** la distribution train/held-out ne semble pas suffisamment représentative de celle du validateur.
 
-`L_total = L_KL + λ * L_distance(student, genesis)`
+4. **Évaluation peu diverse :** le rapport mentionne 50 évaluations, mais seulement quatre prompts builtin cyclés. Il ne s'agit donc pas de 50 prompts indépendants.
 
-La définition de `L_distance` doit respecter la représentation réelle du
-modèle (codes ternaires, scales et tenseurs non quantifiés). Tester
-plusieurs valeurs de `λ` et comparer les compromis sur validation.
+5. **Plateau :** prolonger le même run avec les mêmes paramètres semble offrir des rendements décroissants.
 
-Cette régularisation est une piste à évaluer, pas une condition
-nécessaire : elle peut aider à limiter les dérives, mais aussi empêcher
-une amélioration utile si elle est trop forte.
+### Conclusion de l'expérience 3
 
-### Ressources matérielles
+Cette expérience démontre que le training end-to-end est techniquement réalisable sur une seule GPU.
 
-Le plan estime que le training end-to-end peut nécessiter 8 GPU.
-RESULTS.md rapporte une expérience Layerwise KD sur un pod 1×A6000 de 45
-Go et une évaluation sur 2×A6000. Cela ne démontre pas qu'un
-entraînement end-to-end complet tiendra sur cette configuration.
+Elle ne démontre pas encore que cette méthode améliore le modèle sur la distribution du validateur.
 
-Avant de louer 8×A100, faire un test de faisabilité court pour mesurer
-: - mémoire GPU maximale ; - mémoire des activations, gradients et états
-de l'optimiseur ; - débit tokens/seconde ; - coût par step ; - stabilité
-numérique ; - possibilité de checkpoint/reprise.
+C'est néanmoins la piste la plus prometteuse des trois expériences, car elle optimise directement la métrique finale plutôt qu'une métrique locale intermédiaire.
 
-N'engager une infrastructure plus coûteuse qu'après avoir confirmé que
-le calcul de la loss end-to-end et le backward complet fonctionnent.
-
-------------------------------------------------------------------------
+---
 
-## 7. Exploiter les résultats existants sans répéter les erreurs
+# 4. Points de vigilance sur les métriques
 
-Les expériences précédentes restent utiles comme instruments de
-diagnostic.
+## 4.1 Ne pas mélanger les protocoles
 
-### A. Conserver Scale Optim et Greedy Codes comme outils d'analyse
+Les KL des expériences 1, 2, de la held-out de l'expérience 3 et de l'évaluation canonique ne sont pas directement comparables.
 
-Ne pas les utiliser comme pipeline de production autonome pour modifier
-le King tant que leur effet KL global reste négatif.
-
-Ils peuvent cependant servir à : - mesurer les erreurs de reconstruction
-; - produire des cartes d'erreur par tenseur ; - proposer des régions
-candidates à analyser ; - établir des baselines et des contrôles.
-
-### B. Réutiliser l'analyse des groupes de couches avec prudence
+Chaque résultat doit être accompagné de :
 
-Les groupes 6--7 et 30--31 méritent une investigation supplémentaire,
-car ils concentrent les flips dans l'expérience Layerwise KD.
-
-Mais il faut mesurer leur **sensibilité causale sur la KL finale** avant
-de leur allouer davantage de capacité d'entraînement.
-
-Une méthode possible : - construire des candidats où une seule région
-est modifiée ; - mesurer la KL globale sur un petit jeu fixe ; -
-comparer avec Genesis ; - répéter avec plusieurs seeds ou sous-ensembles
-; - vérifier les résultats sur un jeu de validation indépendant.
+- Hash et identifiant du dataset.
+- Liste exacte des samples et domaines.
+- Révisions exactes du Teacher et du Genesis.
+- Paramètres de rendu et de tokenisation.
+- Masque des tokens évalués.
+- Direction de KL.
+- Précision numérique.
+- Règle d'agrégation.
+- Version du code d'évaluation.
 
-Les tests d'ablation doivent rester diagnostiques : une région peut
-avoir une grande erreur locale sans offrir de gain global lorsqu'elle
-est modifiée.
-
-### C. Construire un tableau de suivi expérimental
+## 4.2 Diversifier l'évaluation
 
-Chaque expérience devrait enregistrer au minimum :
-
-  Champ                Description
-  -------------------- ----------------------------------
-  `experiment_id`      Identifiant unique
-  `base_model_hash`    Hash du Genesis/King de départ
-  `teacher_revision`   Revision exacte du Teacher
-  `dataset_revision`   Revision du corpus
-  `method`             Stratégie et version du code
-  `config_hash`        Hash de la configuration
-  `seed`               Seed aléatoire
-  `train_loss`         Loss d'entraînement
-  `validation_kl`      KL sur validation canonique
-  `official_eval_kl`   KL complète si exécutée
-  `changed_codes`      Nombre de codes modifiés
-  `runtime`            Durée
-  `gpu_cost`           Coût cloud
-  `artifact_hash`      Hash du GGUF final
-  `status`             En cours, rejeté, validé, soumis
+Le self-eval Genesis/Genesis à zéro est utile, mais quatre prompts builtin ne permettent pas de sélectionner sérieusement un candidat destiné à un benchmark d'environ 1 760 samples sur 12 domaines.
 
-------------------------------------------------------------------------
+Il faut créer trois ensembles distincts :
 
-## 8. Feuille de route priorisée
+**Train**
+- Utilisé pour calculer les gradients.
+- Ne doit pas servir à sélectionner les checkpoints.
 
-### P0 --- Fiabiliser la mesure
+**Validation**
+- Utilisé pour sélectionner les checkpoints.
+- Utilisé pour comparer les hyperparamètres.
+- Doit contenir des samples réellement distincts.
 
--   [ ] Unifier `eval_smoke.py` et `quick_eval.py` autour d'une
-    définition de métrique clairement documentée.
--   [ ] Reproduire la valeur de référence Genesis avec le protocole
-    officiel.
--   [ ] Vérifier le sens de la KL, le masque answer tokens et
-    l'agrégation.
--   [ ] Ajouter le test Genesis contre Genesis.
--   [ ] Sauvegarder les revisions, hashes et configurations de chaque
-    run.
+**Test final**
+- Conservé à l'écart pendant les expérimentations.
+- Utilisé uniquement pour la comparaison finale.
 
-**Critère de sortie :** le benchmark reproduit la baseline Genesis et
-donne des résultats stables.
+La validation doit couvrir les différents domaines du validateur.
 
-### P1 --- Prototype end-to-end à petite échelle
+Le test final doit être suffisamment large pour interpréter les petites différences de KL.
 
--   [ ] Initialiser le Student depuis le Genesis.
--   [ ] Faire un forward Teacher/Student sur un batch conforme.
--   [ ] Calculer la KL finale sur les answer tokens.
--   [ ] Vérifier que le backward traverse les couches attendues.
--   [ ] Vérifier que les paramètres optimisés sont bien ceux qui seront
-    exportés.
--   [ ] Effectuer un run court avec learning rate faible.
--   [ ] Sauvegarder plusieurs checkpoints et comparer leur KL de
-    validation.
+## 4.3 Clarifier les références Genesis
 
-**Critère de sortie :** le pipeline end-to-end est techniquement
-correct, reproductible et ne dégrade pas systématiquement la KL de
-validation.
+Les documents mentionnent plusieurs valeurs :
 
-### P2 --- Optimisation contrôlée
+- 0,0565 : référence officielle historique.
+- 0,055488 : self-eval sur quatre prompts.
+- 0,053752 : évaluation canonique de l'expérience 3.
 
--   [ ] Tester la grille de learning rates.
--   [ ] Tester plusieurs nombres de steps.
--   [ ] Tester la régularisation de proximité au Genesis.
--   [ ] Comparer les runs avec plusieurs seeds.
--   [ ] Utiliser les weak spots comme signal de diagnostic, sans imposer
-    une optimisation locale isolée.
--   [ ] Confirmer les meilleurs candidats sur un jeu indépendant.
+Ces nombres ne doivent pas être considérés comme directement contradictoires sans examiner leurs corpus et leurs règles d'agrégation.
 
-**Critère de sortie :** un gain KL reproductible sur validation, pas
-seulement une baisse de loss d'entraînement.
+Une comparaison n'a de sens qu'avec Genesis et le challenger évalués ensemble, sur le même jeu de données et avec la même configuration.
 
-### P3 --- Validation officielle et soumission
+---
 
--   [ ] Packager en GGUF PQ2_0.
--   [ ] Exécuter `ingot check-model` pour la famille et la
-    quantification ciblées.
--   [ ] Exécuter l'évaluation complète alignée sur le protocole
-    officiel.
--   [ ] Vérifier le seuil requis par rapport au King courant.
--   [ ] Conserver une marge de sécurité avant toute soumission.
--   [ ] Soumettre uniquement après validation complète.
+# 5. Recommandations priorisées
 
-### P4 --- Automatisation
+## P0 — Consolider le benchmark avant de consommer plus de GPU
 
--   [ ] Brancher le pipeline validé au daemon.
--   [ ] Déclencher les campagnes à partir des changements de King.
--   [ ] Ajouter des limites de budget et des arrêts automatiques.
--   [ ] Conserver les meilleurs checkpoints et les artefacts.
--   [ ] Activer le provisionnement GPU automatique seulement après
-    validation des stratégies.
+C'est la priorité absolue.
 
-------------------------------------------------------------------------
+Actions :
 
-## 9. Décisions recommandées
+1. Remplacer les prompts builtin cyclés par de vrais samples représentatifs du validateur.
+2. Viser initialement au moins 50 à 100 samples distincts répartis sur les domaines disponibles.
+3. Préparer ensuite une évaluation complète sur le corpus du validateur, soit environ 1 760 samples annoncés.
+4. Exécuter Genesis et chaque candidat dans exactement le même protocole.
+5. Rapporter la KL globale et la KL par domaine.
+6. Conserver le nombre de tokens évalués et la dispersion par sample.
+7. Ajouter un contrôle de reproductibilité.
+8. Documenter les éventuels écarts avec le service officiel.
 
-  -----------------------------------------------------------------------
-  Sujet                               Décision
-  ----------------------------------- -----------------------------------
-  Scale Optim                         Garder comme outil d'analyse ; ne
-                                      pas supposer qu'il améliore la KL
+**Critère de sortie :** disposer d'un benchmark reproductible, représentatif et suffisamment aligné sur l'évaluation de production.
 
-  Greedy Codes                        Garder pour diagnostics/ablation ;
-                                      ne pas l'utiliser seul pour
-                                      produire un challenger
+Ne pas engager de gros entraînement avant d'avoir atteint ce niveau de confiance.
 
-  Layerwise KD avec MSE hidden states Suspendre cette version
+## P1 — Tester l'entraînement sur les 201 tenseurs
 
-  End-to-end avec KL finale           Priorité de recherche
+C'est la prochaine expérience la plus informative.
 
-  Weak spots                          Utiliser pour orienter l'analyse,
-                                      puis vérifier par ablation globale
+L'expérience 3 n'a entraîné que 32 tenseurs sur 201.
 
-  Benchmark                           Unifier avant toute nouvelle
-                                      dépense GPU
+Il faut maintenant tester l'entraînement de tous les tenseurs `PrismLinear`, en conservant le framework single-GPU existant.
 
-  Infrastructure 8×A100               Ne louer qu'après un test de
-                                      faisabilité et un budget estimé
-  -----------------------------------------------------------------------
+Configuration envisagée :
 
-## 10. Conclusion
+- Chargement progressif.
+- Gradient checkpointing.
+- Reprise fiable.
+- Export et packing vérifiés.
+- Validation régulière.
+- Optimizer CPU offload si nécessaire.
 
-Les deux expériences ont apporté une information importante : les
-objectifs locaux utilisés jusqu'ici ne prédisent pas correctement la
-métrique de compétition.
+Avant de réserver une A100 80 Go, mesurer :
 
--   Scale Optim + Greedy Codes améliore la reconstruction per-tensor,
-    mais dégrade fortement la KL.
--   Layerwise KD améliore la MSE des hidden states aux frontières de
-    groupes, mais dégrade également la KL globale.
--   Les groupes 6--7 et 30--31 concentrent la majorité des flips de la
-    deuxième expérience, sans que cela se traduise par un gain
-    end-to-end.
+- Mémoire maximale.
+- Temps par step.
+- Mémoire des gradients.
+- Mémoire optimizer.
+- Temps et coût projetés.
+- Stabilité de l'export.
+- Stabilité du resume.
 
-La suite logique est de mesurer correctement, puis d'optimiser le modèle
-complet avec un objectif directement aligné sur la KL finale. Le
-fine-tuning end-to-end initialisé depuis le Genesis est donc la piste
-prioritaire à tester --- pas un résultat déjà acquis.
+Tester d'abord les possibilités d'optimisation mémoire sur le pipeline existant.
 
-**Règle de décision pour la suite : aucun candidat ne doit être
-considéré comme une amélioration tant qu'il n'a pas battu le
-Genesis/King sur une évaluation comparable, reproductible et alignée sur
-le protocole officiel Ingot.**
+Ne passer à une GPU plus coûteuse que si le profilage le justifie.
 
-------------------------------------------------------------------------
+**Attention :** entraîner les 201 tenseurs est une hypothèse à tester, pas une garantie d'amélioration. Une couverture plus importante peut également dégrader la KL si les données ou les hyperparamètres sont inadéquats.
 
-## Sources
+## P2 — Faire des expériences contrôlées
 
--   Repository du miner : https://github.com/0xRozier/Ingot
--   Plan du projet :
-    https://github.com/0xRozier/Ingot/blob/master/PLAN.md
--   Journal des résultats :
-    https://github.com/0xRozier/Ingot/blob/master/RESULTS.md
--   Repository upstream Ingot : https://github.com/DendriteLabs/ingot
+Ne pas modifier simultanément la couverture, le dataset, le learning rate et le nombre de steps.
+
+Ordre recommandé :
+
+1. Référence Genesis sans modification.
+2. Reproduire le training partiel avec le benchmark enrichi.
+3. Entraîner toutes les couches avec les mêmes données et paramètres, si faisable.
+4. Comparer plusieurs learning rates latents : 0,01 / 0,003 / 0,001.
+5. Tester séparément les learning rates des scales.
+6. Comparer plusieurs tailles de dataset.
+7. Tester une distribution multi-domaines.
+8. Sélectionner les checkpoints uniquement sur la KL de validation.
+
+Enregistrer systématiquement :
+
+- Courbes train et validation.
+- Nombre de codes modifiés.
+- Évolution des scales.
+- Paramètres réellement exportés.
+- KL globale.
+- KL par domaine.
+- Temps et coût de calcul.
+
+L'objectif est d'identifier les paramètres qui améliorent réellement la généralisation.
+
+## P3 — Diagnostiquer le plateau et la représentation
+
+Le faible progrès entre les steps 100 et 300 mérite une investigation.
+
+Vérifier notamment :
+
+- Que le STE et la projection vers les codes ternaires correspondent exactement à ce qui est exporté.
+- Que les gradients atteignent bien les paramètres latents et scales attendus.
+- Que les changements ne sont pas annulés ou quantifiés lors du packing.
+- Si le learning rate est trop élevé au début ou trop faible en fin de run.
+- Si les samples train représentent correctement les domaines de validation.
+- Si la faible proportion de codes modifiés limite la capacité effective d'adaptation.
+
+Ne pas augmenter simplement le nombre de steps avant d'avoir compris ce plateau.
+
+## P4 — Soumission et automatisation
+
+Ne soumettre un modèle que s'il remplit toutes les conditions suivantes :
+
+- Il passe les contrôles d'intégrité GGUF.
+- Il est évalué sur un protocole représentatif.
+- Il bat Genesis d'au moins 3 % sur le même jeu de test.
+- Il conserve un gain cohérent sur les différents domaines.
+- Il ne présente pas de régression majeure sur certains domaines.
+- Son résultat est reproductible depuis le checkpoint et la configuration archivés.
+
+Automatiser ensuite le cycle :
+
+Entraînement → Évaluation → Suivi expérimental → Sélection → Soumission conditionnelle.
+
+---
+
+# 6. Plan d'expérience recommandé
+
+| Étape | Question | Résultat attendu |
+|---|---|---|
+| A | Le benchmark reflète-t-il les vrais samples ? | Validation représentative |
+| B | Le run partiel est-il reproductible ? | Baseline fiable |
+| C | L'entraînement des 201 tenseurs est-il faisable ? | Profil mémoire et débit |
+| D | La couverture totale améliore-t-elle la KL ? | Comparaison contrôlée |
+| E | Quel learning rate généralise le mieux ? | Checkpoint sélectionné par validation |
+| F | Le gain tient-il sur le test complet ? | Décision de soumission |
+
+### Règles d'arrêt
+
+- Arrêter un run si la KL de validation se dégrade durablement.
+- Ne pas prolonger un entraînement en plateau sans hypothèse testable.
+- Ne pas louer une infrastructure coûteuse sans estimation préalable du temps et du coût.
+- Ne pas sélectionner un modèle sur la seule KL de training.
+- Ne pas sélectionner un modèle sur une held-out non alignée avec le validateur.
+- Ne pas soumettre sur la base de quatre prompts uniques.
+
+---
+
+# 7. État du projet à refléter dans PLAN.md
+
+Il est important que le plan de projet distingue les tâches terminées, les expérimentations non concluantes et les prochaines étapes.
+
+## Réalisé
+
+- Architecture d'agents et persistance.
+- Mapping GGUF/HF.
+- Contrôles de packing.
+- Stratégies locales et layerwise testées.
+- Benchmark canonique.
+- Self-eval Genesis/Genesis.
+- Training end-to-end single-GPU partiel.
+- Reprise depuis checkpoint.
+- Pipeline d'export.
+
+## Réalisé mais non concluant
+
+**Training full-attention :**
+- Forte amélioration held-out.
+- Challenger 1,7 % moins bon que Genesis sur la canonical eval rapportée.
+
+**Benchmark canonique :**
+- Cohérence interne validée.
+- Diversité des prompts insuffisante pour sélectionner un candidat final.
+- Alignement avec le validateur de production à confirmer.
+
+## À faire
+
+- Évaluation sur de vrais samples multi-domaines.
+- Vérification de l'alignement exact avec le validateur de production.
+- Test de faisabilité de l'entraînement des 201 tenseurs.
+- Ablations contrôlées de couverture.
+- Ablations contrôlées de données.
+- Ablations contrôlées de learning rates.
+- Test final complet avant toute soumission.
+
+---
+
+# 8. Verdict final
+
+Le progrès majeur est l'ingénierie.
+
+Le projet dispose désormais d'un pipeline end-to-end single-GPU capable de charger, entraîner, reprendre, exporter et évaluer un modèle 9B quantifié.
+
+Le résultat scientifique reste toutefois négatif à ce stade : le challenger de l'expérience 3 ne bat pas Genesis sur l'évaluation canonique rapportée.
+
+La baisse de KL sur la held-out ne se généralise pas encore.
+
+La meilleure prochaine décision est donc :
+
+1. Renforcer le benchmark avec des samples réellement distincts et représentatifs.
+2. Reproduire Genesis et le training partiel sur ce benchmark.
+3. Tester l'entraînement des 201 tenseurs après profilage mémoire.
+4. Faire des ablations contrôlées et sélectionner les checkpoints sur validation.
+5. Engager davantage de budget GPU et soumettre uniquement après un gain robuste sur le test final.
+
+**L'objectif immédiat n'est pas de faire tourner un entraînement plus long ou plus gros. C'est de démontrer, avec une mesure fiable et reproductible, qu'une modification exportée du modèle améliore réellement la KL sur la distribution du validateur.**
+
+---
+
+# Sources
+
+- `PLAN.md` — plan, architecture, état des tâches et prochaines priorités.
+- `RESULTS.md` — protocoles, résultats chiffrés et diagnostics des expériences 1 à 3.
+
+Dépôt : https://github.com/0xRozier/Ingot

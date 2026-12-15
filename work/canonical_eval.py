@@ -58,7 +58,8 @@ DOMAIN_MAX_ANSWER = {
     "swe": 4096,
 }
 
-MAX_PROMPT_TOKENS = 8192  # skip samples whose prompt exceeds this
+# Official validator context window (eval_service/config.py MAX_MODEL_LEN)
+MAX_MODEL_LEN = 36864
 
 # ── Built-in prompts (same as eval_smoke.py) ───────────────────────────────
 
@@ -131,11 +132,17 @@ def per_domain_breakdown(sums: list[tuple[str, Sums]]) -> str:
 
 # ── Sample loading ──────────────────────────────────────────────────────────
 
+def _prompt_limit(domain: str) -> int:
+    """Max prompt tokens for a domain: total context minus answer budget (matches official fits())."""
+    return MAX_MODEL_LEN - DOMAIN_MAX_ANSWER.get(domain, 4096)
+
+
 def load_samples(path: Path | None, n: int, tokenizer: Any = None) -> list[Sample]:
     """Load samples from JSONL or use builtins.
 
     When n=0 and path is given, loads all samples from the file.
-    If tokenizer is provided, skips samples whose prompt exceeds MAX_PROMPT_TOKENS.
+    If tokenizer is provided, skips samples whose prompt exceeds the
+    official validator's limit: MAX_MODEL_LEN - answer_budget(domain).
     """
     if path is not None:
         samples = []
@@ -156,11 +163,16 @@ def load_samples(path: Path | None, n: int, tokenizer: Any = None) -> list[Sampl
             filtered = []
             for s in samples:
                 prompt_ids = render(tokenizer, s)
-                if len(prompt_ids) <= MAX_PROMPT_TOKENS:
+                limit = _prompt_limit(s.domain)
+                if len(prompt_ids) <= limit:
                     filtered.append(s)
+                else:
+                    logger.warning("  Skip {} [{}]: {} tokens > limit {} (MAX_MODEL_LEN={} - budget={})",
+                                   s.id, s.domain, len(prompt_ids), limit,
+                                   MAX_MODEL_LEN, DOMAIN_MAX_ANSWER.get(s.domain, 4096))
             skipped = before - len(filtered)
             if skipped:
-                logger.warning("Skipped {} samples with prompt > {} tokens", skipped, MAX_PROMPT_TOKENS)
+                logger.warning("Skipped {} / {} samples exceeding official prompt limit", skipped, before)
             samples = filtered
         return samples
     return [
@@ -194,6 +206,10 @@ def generate_answer(model: Any, prompt_ids: list[int], max_new: int, device: tor
 
 # ── Logprobs computation ───────────────────────────────────────────────────
 
+# Threshold for switching to KV-cache-based logprobs (saves ~10GB for long prompts)
+_LONG_PROMPT_THRESHOLD = 4096
+
+
 @torch.no_grad()
 def get_answer_logprobs(
     model: Any, prompt_ids: list[int], answer_ids: list[int], device: torch.device,
@@ -203,13 +219,52 @@ def get_answer_logprobs(
     Position i (0-indexed from first answer prediction) predicts answer_ids[i].
     - Row 0: logprobs from the last prompt token, predicting answer[0]
     - Row len(answer)-1: logprobs from answer[-2], predicting answer[-1]
+
+    For long prompts (> _LONG_PROMPT_THRESHOLD), uses a two-phase approach:
+    1. Process prompt tokens to build KV cache (discards logits immediately)
+    2. Forward the last prompt token + answer tokens using KV cache
+    This avoids materializing a [prompt_len, vocab_size] logits tensor.
     """
+    if len(prompt_ids) > _LONG_PROMPT_THRESHOLD:
+        return _get_answer_logprobs_kv(model, prompt_ids, answer_ids, device)
+
     full_ids = torch.tensor([prompt_ids + answer_ids], device=device)
     logits = model(full_ids).logits  # [1, seq, vocab]
     # positions predicting answer tokens: [len(prompt)-1, len(prompt)+len(answer)-1)
     start = len(prompt_ids) - 1
     end = start + len(answer_ids)
     answer_logits = logits[0, start:end].float()  # [len(answer), vocab]
+    return F.log_softmax(answer_logits, dim=-1).cpu()
+
+
+@torch.no_grad()
+def _get_answer_logprobs_kv(
+    model: Any, prompt_ids: list[int], answer_ids: list[int], device: torch.device,
+) -> torch.Tensor:
+    """Memory-efficient logprobs using KV cache for long prompts.
+
+    Phase 1: Process prompt[:-1] in chunks, keeping only KV cache.
+    Phase 2: Forward [prompt[-1]] + answer_ids using the KV cache.
+    Only the phase-2 logits are materialized: [1+len(answer), vocab].
+    """
+    # Phase 1: build KV cache from prompt[:-1] (no logits needed)
+    prefix = prompt_ids[:-1]
+    past_kv = None
+    chunk_size = 2048
+    for i in range(0, len(prefix), chunk_size):
+        chunk = torch.tensor([prefix[i:i + chunk_size]], device=device)
+        out = model(chunk, past_key_values=past_kv, use_cache=True)
+        past_kv = out.past_key_values
+        del out  # free logits for this chunk immediately
+
+    # Phase 2: forward last prompt token + answer tokens → logits for answer predictions
+    continuation = torch.tensor([prompt_ids[-1:] + answer_ids], device=device)
+    out = model(continuation, past_key_values=past_kv, use_cache=False)
+    # out.logits shape: [1, 1 + len(answer), vocab]
+    # Position 0: predicts answer[0] (from last prompt token)
+    # Position i: predicts answer[i]
+    answer_logits = out.logits[0, :len(answer_ids)].float()
+    del out, past_kv
     return F.log_softmax(answer_logits, dim=-1).cpu()
 
 

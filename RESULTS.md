@@ -6,9 +6,9 @@ Journal des expériences menées pour optimiser le modèle ternaire PQ2_0 sur SN
 
 - **Modèle de base** : genesis GGUF (`Ingot-genesis-9B-Q2.gguf`, 2.3 GB)
 - **Teacher** : Qwen/Qwen3.5-9B (BF16, 18 GB)
-- **KL du roi (genesis)** : 0.0565 (eval_smoke.py officiel), 0.075 (mesuré sur notre pod)
+- **KL du roi (genesis)** : 0.0565 (eval_smoke.py officiel), 0.1256 (benchmark 117 samples)
 - **Cible** : KL < 0.0548 (3% mieux que le roi)
-- **Budget GPU** : Lium (SN51), solde initial ~$17, restant ~$13.30
+- **Budget GPU** : Lium (SN51), solde initial ~$17, restant ~$6.98
 
 ---
 
@@ -144,8 +144,9 @@ Benchmark en pure PyTorch qui reproduit exactement le protocole `eval_service` :
 - **Modèles** : chargés séquentiellement (teacher en subprocess pour libérer la VRAM)
 - **Per-domain budgets** : `DOMAIN_MAX_ANSWER` applique les budgets tokens du validateur, cappés par `--max-answer`
 - **OOM guard** : `try/except torch.cuda.OutOfMemoryError` sur `get_answer_logprobs` et `generate_answer`
-- **Prompt filter** : skip les samples dont le prompt tokenisé > 8192 tokens
+- **Prompt filter** : `MAX_MODEL_LEN - answer_budget(domain)` par sample (matches le `fits()` officiel)
 - **On-demand loading** : les logprobs teacher sont chargés un par un pour éviter l'OOM RAM
+- **KV-cache logprobs** : pour les prompts > 4096 tokens, forward en 2 phases (prompt KV cache + answer logits) pour éviter de matérialiser un tenseur logits géant
 
 ### Benchmark multi-domaines (`work/prepare_benchmark.py`)
 
@@ -188,21 +189,29 @@ Per-sample :
 | s2 (17*23) | 24 tokens | 0.0662 | 93.8% |
 | s3 (romeo & juliet) | 23 tokens | 0.0716 | 96.1% |
 
-### Validation multi-domaines (15 décembre)
+### Validation multi-domaines v1 (15 décembre, 78 samples)
 
-Eval sur `eval_benchmark.jsonl` avec `--max-answer 512` sur 1×A6000 45GB.
+Première version avec `MAX_PROMPT_TOKENS = 8192` (limite arbitraire).
 
-42 samples skippés (prompt > 8192 tokens) → **78 samples évalués sur 10 domaines**.
-Domaines manquants : `swe` (0/6), `terminal` (0/9) — tous les prompts dépassent 8k tokens.
-`long_context` réduit à 1/12, `function_calling` à 13/21, `policy_tool_use` à 7/15.
+42 samples skippés → **78 samples évalués sur 10 domaines**.
+Domaines manquants : `swe` (0/6), `terminal` (0/9).
+Genesis KL = 0.1028, self-eval delta = 0.0.
 
-**Self-eval (teacher vs teacher)** : delta = 0.0000000000 — confirmé sur 78 samples multi-domaines.
+### Validation multi-domaines v2 (15 décembre, 117 samples)
 
-**Genesis baseline (genesis vs genesis)** :
+Correction : remplacé la limite arbitraire de 8192 tokens par la logique officielle `MAX_MODEL_LEN (36864) - answer_budget(domain)`. Ajout d'un forward en 2 phases (KV cache + answer logits) pour les prompts longs.
+
+**Résultat** : 117/120 samples passent le filtre (3 exclus par la limite officielle). **12 domaines couverts**.
+
+**Self-eval (genesis vs genesis)** : delta = 0.0000000000 — confirmé sur 117 samples, 12 domaines.
+
+**Genesis baseline** :
 
 | Métrique | Valeur |
 |----------|--------|
-| **KL agrégé** | **0.1028** |
+| **KL agrégé** | **0.1256** |
+| Samples évalués | 117 / 120 |
+| Domaines couverts | 12 / 12 |
 | Self-eval delta | 0.0 exact |
 
 Per-domain breakdown :
@@ -215,31 +224,26 @@ Per-domain breakdown :
 | reasoning | 0.0675 | 9 | 4608 |
 | science_hard | 0.0759 | 6 | 3072 |
 | instruction_following | 0.0815 | 12 | 6144 |
-| function_calling | 0.1305 | 13 | 3627 |
-| policy_tool_use | 0.1432 | 7 | 1761 |
-| long_context | 0.1882 | 1 | 512 |
+| long_context | 0.1138 | 12 | 5957 |
+| function_calling | 0.1248 | 21 | 5457 |
+| policy_tool_use | 0.1408 | 13 | 3300 |
 | knowledge | 0.2077 | 10 | 5120 |
+| swe | 0.2498 | 5 | 2316 |
+| terminal | 0.2772 | 9 | 4017 |
 
-### Analyse de l'écart avec l'officiel
+### Analyse
 
-Notre KL (0.1028) vs officiel (0.0565) → **1.82x plus élevé**. Causes :
-1. **Domaines manquants** : `swe` et `terminal` (KL bas) sont absents car prompts > 8k tokens
-2. **`max_answer=512`** tronque les réponses → les tokens difficiles en fin de séquence sont sous-représentés
-3. **Sous-représentation** : `long_context` (1 sample au lieu de 12) a un KL élevé et pèse autant qu'un domaine complet dans l'agrégation
-
-Malgré l'écart en valeur absolue, le benchmark est **utilisable pour mesurer les deltas relatifs** entre genesis et un candidat sur les 10 domaines couverts.
-
-### Observations
-
-- Genesis KL = **0.0555** sur 4 prompts built-in, cohérent avec le KL officiel de 0.0565
-- Genesis KL = **0.1028** sur 78 samples multi-domaines (10 domaines, `--max-answer 512`)
-- `knowledge` est le domaine le plus difficile (KL=0.2077), `math` le plus facile (KL=0.0376)
-- Top-1 agreement moyen : ~92% sur l'ensemble des domaines
+- `terminal` (KL=0.2772) et `swe` (KL=0.2498) sont les domaines les plus difficiles — ce sont des prompts longs (13-32K tokens) avec des contextes de code
+- `knowledge` (KL=0.2077) reste difficile
+- `math` (KL=0.0376) et `reasoning` (KL=0.0675) sont les plus faciles
+- L'écart avec l'officiel (0.1256 vs 0.0565) est dû au `max_answer=512` : les domaines difficiles (terminal, swe, knowledge) ont des KL élevés qui tirent la moyenne vers le haut
+- Le benchmark v2 couvre désormais les 12 domaines et est **directement utilisable pour les comparaisons relatives**
 
 ### Hardware
 
 - Benchmark initial (4 prompts) : Pod Lium `calm-lion-ae` (1×RTX 4090 24GB, $0.33/h), coût ~$0.13
-- Benchmark multi-domaines : Pod Lium `noble-eagle-90` (1×A6000 45GB, $0.67/h), coût ~$0.60
+- Benchmark v1 (78 samples) : Pod Lium `noble-eagle-90` (1×A6000 45GB, $0.67/h), coût ~$0.60
+- Benchmark v2 (117 samples) + Exp 3 re-eval : Pod Lium `brave-shark-ac` (1×A6000 45GB, $0.67/h), coût ~$1.58
 
 ---
 
@@ -363,8 +367,38 @@ Le training a réduit massivement le KL *sur les données d'entraînement* (0.59
 ### Checkpoints
 
 - `work/e2e_run/best.safetensors` : step 300, 32 tensors delta, 1,337 codes moved (from resume baseline)
-- `work/e2e_run/model.gguf` : GGUF packé (2.3 GB), utilisé pour la canonical eval
-- `work/e2e_run/step-{150,200,250,300}.safetensors` : checkpoints intermédiaires
+- `work/e2e_run/step-{50,100}.safetensors` : checkpoints intermédiaires
+
+### Réévaluation sur benchmark multi-domaines v2 (P1, 15 décembre)
+
+Le challenger de l'Exp 3 (best.safetensors packé en GGUF) a été réévalué sur le benchmark v2 (117 samples, 12 domaines, `--max-answer 512`).
+
+| Modèle | KL globale |
+|--------|-----------|
+| Genesis (king) | **0.1256** |
+| Exp 3 Challenger | **0.1229** |
+| **Amélioration** | **2.1%** |
+
+Per-domain :
+
+| Domaine | Genesis | Challenger | Delta |
+|---------|---------|------------|-------|
+| terminal | 0.2772 | 0.2368 | **-14.6%** |
+| math | 0.0376 | 0.0365 | -2.9% |
+| swe | 0.2498 | 0.2437 | -2.4% |
+| function_calling | 0.1248 | 0.1222 | -2.1% |
+| reasoning | 0.0675 | 0.0663 | -1.8% |
+| knowledge | 0.2077 | 0.2063 | -0.7% |
+| policy_tool_use | 0.1408 | 0.1406 | -0.1% |
+| science_hard | 0.0759 | 0.0766 | +0.9% |
+| competitive_coding | 0.0675 | 0.0685 | +1.5% |
+| instruction_following | 0.0815 | 0.0827 | +1.5% |
+| date_time | 0.0661 | 0.0679 | +2.7% |
+| long_context | 0.1138 | 0.1258 | **+10.5%** |
+
+**Verdict** : Le challenger améliore la KL globale de 2.1%, **insuffisant pour le seuil de 3%** requis pour battre le king. Cependant, contrairement à l'ancienne canonical eval (4 prompts, -1.7% pire), le challenger est effectivement **meilleur que Genesis** quand on mesure sur le vrai protocole multi-domaines.
+
+Les gains sont concentrés sur `terminal` (-14.6%) — un domaine non couvert par le training data. La principale régression est sur `long_context` (+10.5%). L'hypothèse : les 32 tenseurs entraînés (8 couches full_attention) améliorent surtout les couches qui contribuent le plus aux domaines proches des données d'entraînement, mais perturbent légèrement le traitement des prompts très longs.
 
 ---
 
@@ -411,9 +445,15 @@ Le training a réduit massivement le KL *sur les données d'entraînement* (0.59
 > **Les optimisations locales (per-tensor, per-layer) ne marchent pas** sur un modèle entraîné end-to-end.
 > Le genesis GGUF est le résultat d'un training joint qui crée des corrélations d'erreurs entre couches.
 
-> **Le training end-to-end KL fonctionne sur le plan technique** mais nécessite d'entraîner TOUTES les couches (pas seulement 15.9%) pour que les gains se généralisent.
+> **Le training end-to-end KL fonctionne sur le plan technique** et donne un gain de **2.1% sur le benchmark multi-domaines** avec seulement 32/201 tenseurs entraînés. Entraîner TOUTES les couches devrait amplifier ce gain.
 
 > **Le budget mémoire A6000 (45 GB) est insuffisant** pour entraîner les 201 PrismLinear tenseurs simultanément. Un GPU plus gros (A100 80 GB) ou de l'optimizer offloading est nécessaire.
+
+### Annonce team Ingot (15 décembre)
+
+> Le format ternaire fixe PQ2_0 est abandonné. N'importe quelle quantization est acceptée tant que le modèle tient dans le budget mémoire : **6 GB pour le "Affine 9B"** (nouveau, remplace le 9B). Le modèle doit charger et tourner sur le fork llama.cpp du validateur. Détails dans `llms.txt` (à venir).
+
+Cela ouvre la possibilité d'utiliser des formats plus expressifs (Q4_K, Q3_K, GGUF standard) au lieu des ternaires {-1, 0, +1}. Impact à évaluer une fois le code et les spécifications publiés.
 
 ### Budget
 
@@ -422,7 +462,8 @@ Le training a réduit massivement le KL *sur les données d'entraînement* (0.59
 | Exp 1 (scale optim + greedy, eval pod) | ~$1.70 |
 | Exp 2 (layerwise KD) | ~$1.00 |
 | P0 (canonical benchmark, 4 prompts) | ~$0.13 |
-| P0 (benchmark multi-domaines, 78 samples) | ~$0.60 |
-| Exp 3 (e2e training, 2 pods + eval) | ~$2.84 |
-| **Total dépensé** | **~$6.27** |
-| **Solde Lium restant** | **~$9.85** |
+| P0 (benchmark v1, 78 samples) | ~$0.60 |
+| Exp 3 (e2e training, 2 pods) | ~$2.84 |
+| P0+P1 (benchmark v2, 117 samples + Exp 3 re-eval) | ~$1.58 |
+| **Total dépensé** | **~$7.85** |
+| **Solde Lium restant** | **~$6.98** |

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Remote benchmark eval on A6000 (45GB VRAM)
-# Steps: install deps, download models, run self-eval + genesis baseline
+# Full 117-sample benchmark: genesis baseline + Exp 3 challenger
 set -euo pipefail
 
 export PATH=$HOME/.local/bin:$PATH
@@ -10,7 +10,7 @@ echo "=== GPU check ==="
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
 echo "=== STEP 1: Install dependencies ==="
-pip install -q torch safetensors transformers loguru huggingface_hub[hf_transfer] pyarrow 2>&1 | tail -5
+pip install -q torch safetensors transformers loguru huggingface_hub[hf_transfer] pyarrow accelerate 2>&1 | tail -5
 
 echo "=== STEP 2: Download teacher (Qwen3.5-9B) ==="
 if [ ! -d /root/teacher ]; then
@@ -33,12 +33,27 @@ snapshot_download('dendriteholdings/Ingot-genesis-9B-Q2',
     local_dir='/root/genesis')
 "
 fi
-echo "Genesis ready: $(ls /root/genesis/*.gguf 2>/dev/null | wc -l) GGUF file(s)"
+GENESIS_GGUF=$(ls /root/genesis/*.gguf 2>/dev/null | head -1)
+echo "Genesis GGUF: $GENESIS_GGUF"
 
 cd /root/Ingot
 
-echo "=== STEP 4: Self-eval (genesis vs genesis) ==="
-echo "Expected: delta = 0.0"
+echo "=== STEP 4: Pack Exp 3 challenger GGUF ==="
+if [ ! -f /root/challenger.gguf ]; then
+  cd /root/Ingot/ingot
+  python3 -m miner.ternary.pack \
+    --base "$GENESIS_GGUF" \
+    --delta /root/Ingot/work/e2e_run/best.safetensors \
+    --teacher-dir /root/teacher \
+    --out /root/challenger.gguf
+  cd /root/Ingot
+  echo "Challenger GGUF packed: $(du -h /root/challenger.gguf | cut -f1)"
+else
+  echo "Using existing /root/challenger.gguf"
+fi
+
+echo "=== STEP 5: Teacher phase (117 samples, all domains) ==="
+echo "This generates teacher answers + logprobs. Takes ~2-3h for long prompts."
 rm -rf /tmp/canonical_eval_cache
 python3 work/canonical_eval.py \
     --teacher /root/teacher \
@@ -47,21 +62,21 @@ python3 work/canonical_eval.py \
     --data work/eval_benchmark.jsonl \
     --max-answer 512 \
     --cache-dir /tmp/canonical_eval_cache \
-    --out /root/self_eval_results.jsonl
+    --out /root/genesis_self_eval.jsonl
 
 echo ""
-echo "=== STEP 5: Genesis baseline ==="
-echo "Expected: KL ~0.04-0.06"
-# Reuse cached teacher answers from self-eval
+echo "=== STEP 6: Genesis vs Exp 3 challenger ==="
 python3 work/canonical_eval.py \
     --teacher /root/teacher \
     --king /root/genesis \
-    --challenger /root/genesis \
+    --challenger /root/challenger.gguf \
     --data work/eval_benchmark.jsonl \
     --max-answer 512 \
     --cache-dir /tmp/canonical_eval_cache \
-    --out /root/genesis_baseline_results.jsonl
+    --out /root/exp3_vs_genesis.jsonl
 
 echo ""
 echo "=== DONE ==="
-echo "Results saved to /root/self_eval_results.jsonl and /root/genesis_baseline_results.jsonl"
+echo "Results:"
+echo "  Genesis self-eval:  /root/genesis_self_eval.jsonl"
+echo "  Exp3 vs Genesis:    /root/exp3_vs_genesis.jsonl"

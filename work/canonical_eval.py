@@ -184,17 +184,106 @@ def load_teacher(teacher_dir: Path, device: torch.device) -> Any:
     return model
 
 
+def _load_gguf_to_gpu(gguf_path: Path, teacher_dir: Path, device: torch.device) -> Any:
+    """Load GGUF student progressively to GPU to avoid CPU OOM on low-RAM nodes."""
+    import torch.nn as nn
+    from miner.ternary.model import (
+        PrismLinear, fwht, read_pq2, signs_for, row_perm,
+        linear_map, small_map, small_tensors, set_module, set_param, GROUP,
+    )
+    from common.gguf import read_header
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig, Qwen3_5ForCausalLM
+
+    g = read_header(gguf_path)
+    cfg = AutoConfig.from_pretrained(teacher_dir)
+    text = getattr(cfg, "text_config", cfg)
+    text.dtype = torch.bfloat16
+    layer_types = list(text.layer_types)
+
+    with init_empty_weights():
+        model = Qwen3_5ForCausalLM._from_config(
+            text, attn_implementation="sdpa", dtype=torch.bfloat16
+        )
+
+    # Embedding
+    logger.info("  Loading embedding...")
+    codes, scales = read_pq2(gguf_path, g, "token_embd.weight")
+    block, signs = signs_for(g, "token_embd.weight")
+    vocab, hidden = codes.shape
+    emb = torch.empty((vocab, hidden), dtype=torch.bfloat16, device=device)
+    chunk = 4096
+    for s in range(0, vocab, chunk):
+        e = min(s + chunk, vocab)
+        rows_chunk = codes[s:e].float() * scales[s:e].float().repeat_interleave(GROUP, dim=1)
+        emb[s:e] = (fwht(rows_chunk, block) * signs).to(torch.bfloat16)
+        del rows_chunk
+    del codes, scales, signs
+    model.model.embed_tokens = nn.Embedding.from_pretrained(
+        emb, freeze=True, padding_idx=text.pad_token_id
+    )
+    gc.collect()
+
+    # Folded linears
+    logger.info("  Loading folded linears...")
+    lmap = linear_map(layer_types)
+    for i, (hf_path, gname) in enumerate(lmap.items()):
+        codes, scales_t = read_pq2(gguf_path, g, gname)
+        perm = row_perm(gname, text)
+        if perm is not None:
+            codes, scales_t = codes[perm], scales_t[perm]
+        blk, sgn = signs_for(g, gname)
+        pl = PrismLinear(codes, scales_t, sgn, blk, False, torch.bfloat16, "exact")
+        pl.to(device)
+        set_module(model, hf_path, pl)
+        del codes, scales_t, sgn
+        if (i + 1) % 50 == 0:
+            gc.collect()
+            logger.info("  ... {}/{} linears loaded", i + 1, len(lmap))
+    gc.collect()
+
+    # Small tensors
+    logger.info("  Loading small tensors...")
+    sm = small_map(layer_types)
+    values = small_tensors(gguf_path, g, text)
+    for hf_path, v in values.items():
+        set_param(model, hf_path, nn.Parameter(v.to(torch.bfloat16).to(device), requires_grad=False))
+    del values
+    gc.collect()
+
+    # Conv bias
+    for i, kind in enumerate(layer_types):
+        if kind == "linear_attention":
+            conv = model.model.layers[i].linear_attn.conv1d
+            if conv.bias is not None:
+                conv.bias = nn.Parameter(
+                    torch.zeros(conv.bias.shape, dtype=torch.bfloat16, device=device),
+                    requires_grad=False,
+                )
+
+    # Rotary embedding
+    model.model.rotary_emb = type(model.model.rotary_emb)(config=text).to(device)
+
+    left = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+    if left:
+        raise RuntimeError(f"{len(left)} parameters still on meta device: {left[:5]}")
+
+    n_prism = sum(1 for m in model.modules() if isinstance(m, PrismLinear))
+    logger.info("  GGUF loaded: {} PrismLinears on GPU", n_prism)
+    return model.eval()
+
+
 def load_student(model_dir: Path, teacher_dir: Path, device: torch.device) -> Any:
     """Load a GGUF student or a safetensors model."""
-    gguf_files = list(model_dir.glob("*.gguf"))
-    if gguf_files:
-        from miner.ternary.model import load_model
+    # Handle direct GGUF file path
+    if model_dir.is_file() and model_dir.suffix == ".gguf":
         logger.info("Loading GGUF student from {}", model_dir)
-        gguf = gguf_files[0]
-        model = load_model(gguf, teacher_dir, trainable=False, frozen_as="exact",
-                           compute_dtype=torch.bfloat16)
-        model.to(device).eval()
-        return model
+        return _load_gguf_to_gpu(model_dir, teacher_dir, device)
+    # Handle directory containing GGUF
+    gguf_files = list(model_dir.glob("*.gguf")) if model_dir.is_dir() else []
+    if gguf_files:
+        logger.info("Loading GGUF student from {}", gguf_files[0])
+        return _load_gguf_to_gpu(gguf_files[0], teacher_dir, device)
     else:
         # Safetensors model (e.g., the teacher itself as a student for self-eval)
         return load_teacher(model_dir, device)

@@ -174,6 +174,131 @@ Per-sample :
 
 ---
 
+## Expérience 3 : End-to-End KL Training (single GPU)
+
+**Date** : 14 décembre 2026 — **TERMINÉE**
+
+### Hypothèse
+
+Le training end-to-end avec la loss KL sur les logits finaux (la même métrique que l'évaluation officielle) est la seule approche qui peut améliorer un modèle déjà entraîné end-to-end. Contrairement aux approches locales (per-tensor, per-layer), le gradient traverse tout le modèle et peut préserver les corrélations inter-couches.
+
+### Innovations techniques
+
+1. **Progressive GPU offload loader** : reimplementation de `load_model()` qui déplace chaque composant sur GPU dès sa construction (embedding par chunks de 4096 lignes, PrismLinear un par un). Permet de charger un modèle 9B sur un noeud avec seulement 31 GB de RAM.
+
+2. **Single-GPU training** : adaptation du pipeline upstream (conçu pour 8×A100 avec FSDP2) pour tourner sur 1 GPU :
+   - Pas de FSDP2, pas de `dist.init_process_group()`
+   - `frozen_as="exact"` (int8 codes + fp16 scales) au lieu de `"bf16"` pour les couches gelées
+   - `torch.autocast("cuda", dtype=torch.bfloat16)` pour le mixed precision
+   - Teacher chargé avec `device_map=device` (pas de copie CPU)
+   - Adafactor au lieu d'AdamW (pas de momentum, ~50% moins de mémoire optimizer)
+
+3. **Budget mémoire** (A6000 45 GB) :
+   - Student (exact frozen + trainable self_attn) : 12.0 GB
+   - Teacher (BF16) : 17.9 GB → total 29.9 GB
+   - Peak avec activations : 38.8 GB / 45 GB
+
+### Protocole
+
+- **Modèle de base** : genesis GGUF
+- **Trainable** : `full-attention` (self_attn seulement, 32 linears / 8 layers, 469.8M params latent)
+- **Loss** : KL(teacher || student) sur les tokens de réponse
+- **Optimizer** : Adafactor (3.7M scales séparés)
+- **LR** : 0.01 (latent), 1e-5 (scales), 1e-4 (small), warmup 30 steps, cosine decay
+- **Data** : 468 training + 32 held-out, max_seq=2048
+- **Gradient** : checkpointing activé, grad_accum=4, clip=1.0
+
+### Résultats — Run 1 (steps 0-115, pod expiré)
+
+| Step | KL/token (train) | KL/token (held-out) | Top-1 | Codes moved | LR |
+|------|------------------|--------------------:|-------|-------------|-----|
+| 0 | — | 0.5953 | — | 0 | 0 |
+| 5 | 0.6122 | — | 0.692 | 0 | 1.67e-3 |
+| 10 | 0.5743 | — | 0.701 | 0 | 3.33e-3 |
+| 15 | 0.5563 | — | 0.698 | 0 | 5.00e-3 |
+| 20 | 0.4778 | **0.4279** | 0.720 | 2 | 6.67e-3 |
+| 25 | 0.4324 | — | 0.732 | 190 | 8.33e-3 |
+| 30 | 0.3737 | — | 0.747 | 5,638 | 1.00e-2 |
+| 35 | 0.3673 | — | 0.752 | 21,833 | 9.99e-3 |
+| 40 | 0.3772 | **0.3267** | 0.746 | 37,633 | 9.97e-3 |
+| 45 | 0.3352 | — | 0.758 | 54,561 | 9.92e-3 |
+| 50 | 0.3328 | — | 0.759 | 67,892 | 9.87e-3 |
+| 55 | 0.2962 | — | 0.767 | 81,350 | 9.79e-3 |
+| 60 | 0.3165 | **0.3086** | 0.763 | 100,452 | 9.70e-3 |
+| 65 | 0.3195 | — | 0.763 | 119,051 | 9.59e-3 |
+| 70 | 0.3339 | — | 0.755 | 136,727 | 9.47e-3 |
+| 75 | 0.3250 | — | 0.767 | 153,293 | 9.33e-3 |
+| 80 | 0.3193 | **0.2998** | 0.768 | 167,140 | 9.18e-3 |
+| 85 | 0.2974 | — | 0.776 | 182,053 | 9.01e-3 |
+| 90 | 0.3142 | — | 0.767 | 201,782 | 8.83e-3 |
+| 95 | 0.3091 | — | 0.775 | 220,748 | 8.64e-3 |
+| 100 | 0.3288 | **0.2949** | 0.761 | 237,115 | 8.43e-3 |
+| 105 | 0.3192 | — | 0.763 | 253,098 | 8.21e-3 |
+| 110 | 0.3089 | — | 0.767 | 270,654 | 7.99e-3 |
+| 115 | 0.2920 | — | 0.773 | 285,445 | 7.75e-3 |
+
+### Résultats — Run 2 (steps 100-300, repris depuis best.safetensors)
+
+Resume validé : held-out KL au step 100 = 0.29477 (match le 0.2949 du run 1).
+
+| Step | KL/token (train) | KL/token (held-out) | Top-1 | Codes moved |
+|------|------------------|--------------------:|-------|-------------|
+| 100 | — | 0.29477 | — | 0 (baseline) |
+| 120 | 0.2887 | **0.29476** | 0.775 | 59 |
+| 140 | 0.2904 | **0.29381** | 0.773 | 158 |
+| 160 | 0.2838 | **0.29326** | 0.776 | 263 |
+| 180 | 0.2882 | **0.29312** | 0.776 | 367 |
+| 200 | 0.2810 | **0.29281** | 0.777 | 487 |
+| 220 | 0.2804 | **0.29254** | 0.779 | 619 |
+| 240 | 0.2838 | **0.29241** | 0.778 | 782 |
+| 260 | 0.2808 | **0.29224** | 0.779 | 952 |
+| 280 | 0.2855 | **0.29221** | 0.778 | 1,118 |
+| 300 | 0.2814 | **0.29217** | 0.779 | 1,337 |
+
+**Best held-out KL : 0.29217 au step 300 (vs 0.5953 baseline = -50.9%).**
+
+Training complet (300 steps). Amélioration très marginale après step 100 (0.2949 → 0.2922, soit -0.9% relatif en 200 steps supplémentaires). La courbe est en plateau.
+
+### Pack GGUF et Canonical Eval
+
+Le delta (32 tenseurs codes + scales) a été packé en GGUF via `miner.ternary.pack` : round-trip vérifié (0 diffs entre delta et GGUF packé).
+
+**Canonical eval (50 samples, 4 prompts builtin cyclés)** :
+
+| Modèle | KL agrégé | Top-1 moyen |
+|--------|-----------|-------------|
+| King (genesis) | **0.053752** | 93.8% |
+| Challenger (trained) | **0.054647** | 94.1% |
+| Delta | **-0.000896** (-1.7%) | — |
+
+**Verdict : le modèle entraîné est 1.7% PIRE que genesis sur la canonical eval.**
+
+### Diagnostic
+
+Le training a réduit massivement le KL *sur les données d'entraînement* (0.595 → 0.292, -51%) mais n'a **pas amélioré** le KL canonique. Causes identifiées :
+
+1. **Couverture trop faible** : seuls 32 / 201 PrismLinear tenseurs ont été modifiés (8 couches full_attention × 4 projections). Les 169 tenseurs des 24 couches linear_attention sont restés inchangés. Le modèle a 8 couches full_attention et 24 couches linear_attention.
+
+2. **Changements trop conservateurs** : même dans les tenseurs entraînés, seulement 0.03% des codes ont été flippés (1,337 / 4.19M par tenseur en moyenne).
+
+3. **Overfitting possible** : le training data (`train_data.jsonl`, format prompt/answer) a une distribution différente des 4 prompts builtin de la canonical eval. Avec 468 samples de training et 300 steps × 4 grad_accum = 1200 iterations, chaque sample est vu ~2.6 fois.
+
+4. **Évaluation trop pauvre** : seulement 4 prompts uniques dans la canonical eval (cyclés 12.5 fois). Trop peu pour une mesure fiable.
+
+### Hardware
+
+- **Run 1** : Pod Lium `cosmic-hawk-26` (1×A6000 45GB, $0.67/h), ~1h35m, coût ~$1.07
+- **Run 2** : Pod Lium `swift-matrix-e7` (1×A6000 45GB, $0.67/h), ~1h + eval, coût ~$1.77
+- **Total** : ~$2.84
+
+### Checkpoints
+
+- `work/e2e_run/best.safetensors` : step 300, 32 tensors delta, 1,337 codes moved (from resume baseline)
+- `work/e2e_run/model.gguf` : GGUF packé (2.3 GB), utilisé pour la canonical eval
+- `work/e2e_run/step-{150,200,250,300}.safetensors` : checkpoints intermédiaires
+
+---
+
 ## Conclusions
 
 ### Ce qui ne marche pas (et pourquoi)
@@ -182,17 +307,52 @@ Per-sample :
 |----------|---------------------|
 | Optimisation per-tensor (scale optim, greedy codes) | Détruit la compensation inter-couches |
 | Optimisation per-layer (layerwise KD) | La MSE hidden states ≠ KL end-to-end, compensation inter-groupes détruite |
+| Training end-to-end `full-attention` seulement | Ne modifie que 32/201 tenseurs (8/32 couches). Pas assez de couverture. |
 | Toute optimisation locale | Le genesis est un optimum local du training end-to-end. Toute perturbation locale le dégrade. |
 
-### Ce qui marcherait (théoriquement)
+### Ce qui fonctionne (framework)
 
-1. **Training end-to-end avec initialisation genesis** : reprendre le pipeline upstream (`miner.ternary.train`), initialiser depuis genesis, fine-tune avec LR très bas et peu de steps. Nécessite 8×A100 80GB.
+1. **Le framework single-GPU est opérationnel** :
+   - Progressive GPU offload loader : charge un modèle 9B sur 31 GB RAM + 45 GB VRAM
+   - Adafactor + frozen_as="exact" : mémoire optimizer négligeable
+   - Resume depuis checkpoint : validé, reproduit exactement le même KL
+   - Export → Pack → GGUF : round-trip vérifié (0 diffs)
+   - Canonical eval avec progressive loader : fonctionne en ~2 min
 
-2. **Training end-to-end from scratch avec meilleur data** : même pipeline que les mineurs compétitifs mais avec data sélectionné pour cibler les weak spots du roi.
+2. **Le training end-to-end KL converge** (sur les données d'entraînement) :
+   - 51% de réduction du KL train en 300 steps
+   - Mais ne se traduit pas en amélioration canonique avec seulement 15.9% des tenseurs entraînés
 
-3. **Distillation end-to-end** : comme layerwise KD mais avec la loss KL sur les logits finaux au lieu de MSE sur les hidden states intermédiaires. Nécessite de faire passer le gradient à travers tout le modèle (8×A100 avec FSDP2).
+### Prochaines étapes pour battre genesis
 
-### Leçon principale
+1. **Entraîner TOUTES les couches** (`--train all` ou `--train attention`).
+   - Le modèle a 8 couches full_attention + 24 couches linear_attention.
+   - `--train attention` = 201 PrismLinear tenseurs au lieu de 32.
+   - Mémoire estimée : besoin ~60-70 GB VRAM → A100 80 GB ($1.50-3.00/h).
+   - Alternative : gradient checkpointing agressif + optimizer CPU offload pour tenir sur A6000.
 
-> **On ne peut pas améliorer un modèle entraîné end-to-end par des optimisations locales.**
-> Le genesis GGUF est le résultat d'un training joint qui crée des corrélations d'erreurs entre toutes les couches. Ces corrélations sont précieuses (elles réduisent le KL) mais invisibles au niveau d'un tenseur ou d'un groupe de couches. Les détruire est facile ; les recréer nécessite du training end-to-end.
+2. **Diversifier les données** : utiliser les prompts multi-domaines du validateur (12 domaines, ~1760 samples) au lieu de 468 samples mono-domaine.
+
+3. **Plus de steps** : 300 steps avec 4 grad_accum = 1200 iterations, mais le plateau commence dès step 100 avec seulement 32 tenseurs. Avec 201 tenseurs, le modèle a beaucoup plus de capacité à améliorer.
+
+4. **Évaluation réaliste** : canonical eval avec les vrais samples du validateur (pas 4 prompts builtin).
+
+### Leçons principales
+
+> **Les optimisations locales (per-tensor, per-layer) ne marchent pas** sur un modèle entraîné end-to-end.
+> Le genesis GGUF est le résultat d'un training joint qui crée des corrélations d'erreurs entre couches.
+
+> **Le training end-to-end KL fonctionne sur le plan technique** mais nécessite d'entraîner TOUTES les couches (pas seulement 15.9%) pour que les gains se généralisent.
+
+> **Le budget mémoire A6000 (45 GB) est insuffisant** pour entraîner les 201 PrismLinear tenseurs simultanément. Un GPU plus gros (A100 80 GB) ou de l'optimizer offloading est nécessaire.
+
+### Budget
+
+| Poste | Coût |
+|-------|------|
+| Exp 1 (scale optim + greedy, eval pod) | ~$1.70 |
+| Exp 2 (layerwise KD) | ~$1.00 |
+| P0 (canonical benchmark) | ~$0.13 |
+| Exp 3 (e2e training, 2 pods + eval) | ~$2.84 |
+| **Total dépensé** | **~$5.67** |
+| **Solde Lium restant** | **~$11.33** |

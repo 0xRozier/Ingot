@@ -26,20 +26,23 @@ Voir `RESULTS.md` pour le détail des expériences.
 | **Scale Optim** | Done | MSE/tenseur ↓ mais KL global ↑ 3x | Per-tensor, casse les corrélations |
 | **Greedy Codes** | Done | 2.6M codes flippés, MSE ↓ mais KL ↑ 3x | Per-tensor, même problème |
 | **Layerwise KD** | Done | 61k codes flippés, hidden state MSE ↓ mais KL ↑ 35% | Per-layer, ne capture pas les interactions end-to-end |
-| **Gradient Train** | Non testé | — | Nécessite 8×A100 + FSDP2, budget insuffisant |
+| **Gradient Train (full-attn)** | **Done** | Held-out KL -51%, mais canonical KL -1.7% (pire) | Couverture trop faible : 32/201 tenseurs (8/32 couches) |
 
-## Ce qui fonctionnerait
+## État actuel
 
-1. **Training end-to-end KL** à partir du genesis comme initialisation :
-   - Utiliser le pipeline upstream (`miner.ternary.train`) avec `torchrun` + FSDP2
-   - LR très conservateur, peu de steps, checkpoint fréquent + rollback
-   - Hardware : 8×A100 80GB (~$15-25/h sur Lium)
-   - **Bloquant** : budget restant ~$13.50
+Le framework de training single-GPU fonctionne (progressive loader, resume, pack, eval). Mais entraîner seulement les 8 couches full_attention (15.9% du modèle) n'est pas suffisant. Les gains ne se généralisent pas.
 
-2. **Data-centric** : même pipeline que les mineurs compétitifs, mais avec meilleur data :
-   - Cibler les weak spots du roi (domaines où il performe le moins bien)
-   - Augmenter le dataset d'entraînement
-   - Mieux sélectionner les prompts via `teacher_data --draw`
+**Prochaine étape** : entraîner TOUTES les couches (`--train all`, 201 tenseurs) sur un GPU plus gros (A100 80 GB) ou avec optimizer offloading.
+
+## Infrastructure single-GPU
+
+Script : `work/train_single_gpu.py` + `work/canonical_eval.py`
+
+- Progressive GPU offload loader : charge un modèle 9B sur 31 GB RAM + 45 GB VRAM
+- Resume depuis checkpoint validé (reproductible)
+- Export → Pack GGUF → Canonical eval : pipeline complet
+- Adafactor + frozen_as="exact" : mémoire optimizer négligeable
+- `torch.autocast` pour le mixed precision sans FSDP2
 
 ## Architecture
 
@@ -88,18 +91,23 @@ Ingot/
 - [x] Layerwise KD rewrite (single-GPU memory efficient, A6000 45GB)
 - [x] Quick eval script (single-GPU, séquentiel)
 - [x] Infrastructure Lium (rsync, ssh, pod management)
+- [x] Canonical benchmark (`work/canonical_eval.py`) avec progressive GPU loader
+- [x] Single-GPU e2e training (`work/train_single_gpu.py`) avec progressive loader + resume
+- [x] Training full-attention 300 steps : held-out KL -51%, canonical KL -1.7% (trop peu de couverture)
+- [x] Pack GGUF + canonical eval pipeline complet
 
 ## Ce qu'il reste à faire
 
-### Option A — Training end-to-end (si budget disponible)
+### Priorité 1 — Training all-layers (toutes les 201 PrismLinear)
 
-- [ ] Obtenir accès à 8×A100 80GB (~$15-25/h)
-- [ ] Adapter `miner.ternary.train` pour fine-tune depuis genesis
-- [ ] Préparer dataset diversifié (wikitext + domaines faibles du roi)
-- [ ] Lancer training avec LR conservateur + rollback
-- [ ] Evaluer et soumettre si KL < 0.0548
+- [ ] Ajouter optimizer CPU offload (move optimizer states to CPU during eval) OU louer A100 80 GB
+- [ ] Lancer `--train all` ou `--train attention` (201 tenseurs au lieu de 32)
+- [ ] Préparer dataset diversifié multi-domaine (12 domaines du validateur)
+- [ ] Canonical eval avec les vrais samples du validateur (pas 4 prompts builtin)
+- [ ] Évaluer sur 50+ samples diversifiés
+- [ ] Soumettre si KL canonique < 0.0548 (3% mieux que genesis)
 
-### Option B — Soumission directe (si on trouve une autre approche)
+### Priorité 2 — Soumission
 
 - [ ] Créer wallet Bittensor + register SN97
 - [ ] Soumettre quand KL battu de 3%+

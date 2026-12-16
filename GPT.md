@@ -261,7 +261,7 @@ Les GGUF (6 GB chacun) ne sont PAS telecharges localement :
 
 Le point bloquant technique est le training : `PrismLinear` ne gere que les codes ternaires {-1,0,1}. Pour les block quants (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS), il faudrait implementer un STE specifique a chaque format de quantification.
 
----
+`work/prepare_benchmark.py`
 
 # 7. Architecture du modele
 
@@ -295,7 +295,7 @@ Chaque full_attention block contient :
 
 ---
 
-# 8. Tableau de suivi
+# 9. Reproductibilité
 
 | Priorite | Action | Etat |
 |---|---|---|

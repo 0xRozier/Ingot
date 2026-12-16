@@ -1,14 +1,20 @@
 # Résultats expérimentaux — Ingot Miner
 
-Journal des expériences menées pour optimiser le modèle ternaire PQ2_0 sur SN97.
+Journal des expériences menées pour optimiser le modèle sur SN97.
 
 ## Contexte
 
-- **Modèle de base** : genesis GGUF (`Ingot-genesis-9B-Q2.gguf`, 2.3 GB)
-- **Teacher** : Qwen/Qwen3.5-9B (BF16, 18 GB)
-- **KL du roi (genesis)** : 0.0565 (eval_smoke.py officiel), 0.1256 (benchmark 117 samples)
-- **Cible** : KL < 0.0548 (3% mieux que le roi)
-- **Budget GPU** : Lium (SN51), solde initial ~$17, restant ~$6.98
+**Ancienne compétition (qwen35_9b.q2, terminée)**
+- Modèle de base : genesis GGUF (`Ingot-genesis-9B-Q2.gguf`, 2.3 GB, format ternaire PQ2_0)
+- Teacher : Qwen/Qwen3.5-9B (BF16, 18 GB), fixe
+- KL du roi (genesis) : 0.0565 (eval_smoke.py officiel), 0.1256 (benchmark 117 samples)
+
+**Nouvelle compétition (affine_9b.6gb, active depuis 15 décembre)**
+- Modèle de base : genesis GGUF (`Ingot-genesis-Affine-9B-6GB.gguf`, 5.6 GB, Q4_K_M)
+- Teacher : `dendriteholdings/Affine-9B-head` (BF16, 17.9 GB), **rotatif** (lun/jeu 12:00 UTC)
+- Format : n'importe quel GGUF dans la limite mémoire de **6 GB**
+- Marge KL : 3%
+- Budget GPU : Lium (SN51), solde initial ~$17, restant ~$5.80
 
 ---
 
@@ -402,58 +408,109 @@ Les gains sont concentrés sur `terminal` (-14.6%) — un domaine non couvert pa
 
 ---
 
+## Expérience 4 : Re-quantization imatrix (Affine 9B)
+
+**Date** : 16 décembre 2026 — **TERMINÉE**
+
+### Hypothèse
+
+Le genesis Affine 9B est un Q4_K_M "vanilla" (sans importance matrix) du premier teacher head. Re-quantifier le même teacher avec une importance matrix et/ou plus de bits par poids (en utilisant la marge mémoire de 382 MB) devrait produire un meilleur modèle.
+
+### Protocole
+
+1. Téléchargement du teacher BF16 GGUF (`Affine-9B-head-r000295-BF16.gguf`, 17.9 GB) et du genesis (5.6 GB) depuis HuggingFace
+2. Calcul d'une importance matrix sur 120 benchmark samples (512 chunks, A6000 GPU)
+3. Quantification avec `llama-quantize --imatrix` en plusieurs variantes
+4. Conformage via `conform_gguf.py --plain` + validation
+
+### Résultats — Perplexité (128 chunks, ctx=2048)
+
+| Modèle | PPL | ± | BPW | Mémoire | Types |
+|--------|-----|---|-----|---------|-------|
+| **Genesis (Q4_K_M vanilla)** | **11.29** | 0.14 | 5.02 | 5618 MB | Q4_K + Q6_K |
+| Q4_K_M + imatrix (même layout) | **11.26** | 0.14 | 5.02 | 5618 MB | Q4_K + Q6_K |
+| target-5700 (Q5K/IQ4XS/Q6K) | 11.49 | 0.14 | 5.33 | 5966 MB | Q5_K + IQ4_XS + Q6_K |
+| target-5700 (Q5K/Q4K/Q6K, no IQ) | 11.91 | 0.15 | 5.33 | 5966 MB | Q5_K + Q4_K + Q6_K |
+
+### Diagnostic
+
+1. **L'imatrix donne +0.3% PPL** quand les types par tenseur sont identiques au genesis. Amélioration réelle mais marginale.
+
+2. **Plus de bits ≠ meilleure qualité** : les variantes à 5.33 BPW (6.2% plus de bits) sont **pires** que le genesis à 5.02 BPW. Le changement de types par tenseur (Q4_K → Q5_K pour certains, dégradation en IQ4_XS ou Q4_K pour d'autres) dégrade la qualité globale.
+
+3. **Le layout Q4_K_M standard est optimal** pour cette architecture hybride (Qwen3.5 attention + Mamba linear_attention). Les heuristiques de llama.cpp (Q6_K pour attn_v et ffn_down, Q4_K pour le reste) sont bien adaptées.
+
+4. **Vérification structurelle** : les 427 tenseurs du genesis et de notre Q4_K_M imatrix ont exactement les mêmes types GGML (0 différences). Seules les valeurs quantifiées diffèrent.
+
+### Conclusion
+
+**La re-quantization pure ne peut pas battre genesis de 3%.** Le genesis est un Q4_K_M compétent du même teacher head. Avec la même taille et le même layout, l'imatrix n'apporte que 0.3%. Les tentatives d'utiliser la marge mémoire (382 MB) sont contre-productives car elles perturbent le layout optimal.
+
+### Hardware
+
+- Pod Lium `zesty-matrix-a3` (1×A6000 45GB, $0.67/h)
+- Temps total : ~1h (build + downloads + 3 quantizations + 4 PPL evals)
+- Coût estimé : ~$0.70
+
+---
+
 ## Conclusions
 
 ### Ce qui ne marche pas (et pourquoi)
 
-| Approche | Problème fondamental |
-|----------|---------------------|
-| Optimisation per-tensor (scale optim, greedy codes) | Détruit la compensation inter-couches |
-| Optimisation per-layer (layerwise KD) | La MSE hidden states ≠ KL end-to-end, compensation inter-groupes détruite |
-| Training end-to-end `full-attention` seulement | Ne modifie que 32/201 tenseurs (8/32 couches). Pas assez de couverture. |
-| Toute optimisation locale | Le genesis est un optimum local du training end-to-end. Toute perturbation locale le dégrade. |
+| Approche | Problème fondamental | Compétition |
+|----------|---------------------|-------------|
+| Optimisation per-tensor (scale optim, greedy codes) | Détruit la compensation inter-couches | qwen35_9b.q2 |
+| Optimisation per-layer (layerwise KD) | MSE hidden states ≠ KL e2e | qwen35_9b.q2 |
+| Training e2e `full-attention` seulement | Ne modifie que 32/201 tenseurs | qwen35_9b.q2 |
+| **Re-quantization imatrix** | **Le layout Q4_K_M est déjà optimal ; imatrix = +0.3% seulement** | **affine_9b.6gb** |
+| **Re-quantization avec plus de bits** | **Changer les types par tenseur dégrade la qualité** | **affine_9b.6gb** |
 
 ### Ce qui fonctionne (framework)
 
-1. **Le framework single-GPU est opérationnel** :
-   - Progressive GPU offload loader : charge un modèle 9B sur 31 GB RAM + 45 GB VRAM
-   - Adafactor + frozen_as="exact" : mémoire optimizer négligeable
-   - Resume depuis checkpoint : validé, reproduit exactement le même KL
-   - Export → Pack → GGUF : round-trip vérifié (0 diffs)
-   - Canonical eval avec progressive loader : fonctionne en ~2 min
+1. **Pipeline quantization GGUF opérationnel** :
+   - Téléchargement teacher/genesis depuis HuggingFace
+   - Build llama.cpp, imatrix, quantize, conform, validate
+   - Patch `conform_gguf.py` pour shapes 4D (llama.cpp récent vs genesis 2D)
+   - Validation PASS sur `affine_9b.6gb` (99.43% de la limite mémoire)
 
 2. **Le training end-to-end KL converge** (sur les données d'entraînement) :
-   - 51% de réduction du KL train en 300 steps
-   - Mais ne se traduit pas en amélioration canonique avec seulement 15.9% des tenseurs entraînés
+   - 51% de réduction du KL train en 300 steps (Exp 3)
+   - 2.1% d'amélioration sur le benchmark multi-domaines avec 32/201 tenseurs
 
-### Prochaines étapes pour battre genesis
+3. **Benchmark canonique** : 117 samples, 12 domaines, reproduit le protocole officiel
 
-1. **Entraîner TOUTES les couches** (`--train all` ou `--train attention`).
-   - Le modèle a 8 couches full_attention + 24 couches linear_attention.
-   - `--train attention` = 201 PrismLinear tenseurs au lieu de 32.
-   - Mémoire estimée : besoin ~60-70 GB VRAM → A100 80 GB ($1.50-3.00/h).
-   - Alternative : gradient checkpointing agressif + optimizer CPU offload pour tenir sur A6000.
+### Stratégie pour battre genesis Affine 9B
 
-2. **Diversifier les données** : utiliser les prompts multi-domaines du validateur (12 domaines, ~1760 samples) au lieu de 468 samples mono-domaine.
+La re-quantization ne suffit pas. Deux voies restent :
 
-3. **Plus de steps** : 300 steps avec 4 grad_accum = 1200 iterations, mais le plateau commence dès step 100 avec seulement 32 tenseurs. Avec 201 tenseurs, le modèle a beaucoup plus de capacité à améliorer.
+#### Voie 1 : Rotation du teacher (passive, $0)
+- Le teacher tourne lun/jeu à 12:00 UTC
+- Genesis = Q4_K_M du **premier** teacher head (r000295)
+- Quand le teacher change, genesis aura un KL intrinsèquement plus élevé contre le nouveau teacher
+- Notre Q4_K_M du **nouveau** teacher aura un avantage naturel
+- **Action** : surveiller `schedule.json`, re-quantifier dès qu'un nouveau head apparaît
 
-4. **Évaluation réaliste** : canonical eval avec les vrais samples du validateur (pas 4 prompts builtin).
+#### Voie 2 : Knowledge Distillation sur GGUF (active, ~$3-5)
+- Fine-tuner les poids quantifiés pour minimiser KL(teacher || student)
+- Différences vs l'ancien framework ternaire :
+  - Plus besoin du format PQ2_0 — les types GGUF standard (Q4_K, Q6_K) sont plus expressifs
+  - Le gradient à travers les poids quantifiés nécessite un STE adapté aux block quants
+  - `conform_gguf.py` gère la conversion finale
+- **Prérequis** : adapter `train_single_gpu.py` pour charger/entraîner des modèles GGUF au lieu de PrismLinear
+- **Budget estimé** : A6000 1-2h pour le training, $0.67-1.34
 
 ### Leçons principales
 
-> **Les optimisations locales (per-tensor, per-layer) ne marchent pas** sur un modèle entraîné end-to-end.
-> Le genesis GGUF est le résultat d'un training joint qui crée des corrélations d'erreurs entre couches.
+> **Re-quantifier le même modèle au même taux de bits ne donne que ~0.3% d'amélioration.**
+> Le genesis Q4_K_M est déjà un optimum local de la quantification standard.
 
-> **Le training end-to-end KL fonctionne sur le plan technique** et donne un gain de **2.1% sur le benchmark multi-domaines** avec seulement 32/201 tenseurs entraînés. Entraîner TOUTES les couches devrait amplifier ce gain.
+> **Augmenter les bits par poids ne marche pas naïvement** : le changement de types GGML par tenseur
+> dégrade la qualité plus que l'augmentation de bits ne l'améliore. Le layout Q4_K_M standard (Q4_K + Q6_K)
+> est mieux adapté que les layouts mixtes (Q5_K + IQ4_XS ou Q5_K + Q4_K).
 
-> **Le budget mémoire A6000 (45 GB) est insuffisant** pour entraîner les 201 PrismLinear tenseurs simultanément. Un GPU plus gros (A100 80 GB) ou de l'optimizer offloading est nécessaire.
-
-### Annonce team Ingot (15 décembre)
-
-> Le format ternaire fixe PQ2_0 est abandonné. N'importe quelle quantization est acceptée tant que le modèle tient dans le budget mémoire : **6 GB pour le "Affine 9B"** (nouveau, remplace le 9B). Le modèle doit charger et tourner sur le fork llama.cpp du validateur. Détails dans `llms.txt` (à venir).
-
-Cela ouvre la possibilité d'utiliser des formats plus expressifs (Q4_K, Q3_K, GGUF standard) au lieu des ternaires {-1, 0, +1}. Impact à évaluer une fois le code et les spécifications publiés.
+> **La rotation du teacher est la voie la plus simple** vers un avantage KL significatif.
+> Chaque rotation donne un avantage structurel au challenger qui re-quantifie le nouveau teacher.
 
 ### Budget
 
@@ -465,5 +522,6 @@ Cela ouvre la possibilité d'utiliser des formats plus expressifs (Q4_K, Q3_K, G
 | P0 (benchmark v1, 78 samples) | ~$0.60 |
 | Exp 3 (e2e training, 2 pods) | ~$2.84 |
 | P0+P1 (benchmark v2, 117 samples + Exp 3 re-eval) | ~$1.58 |
-| **Total dépensé** | **~$7.85** |
-| **Solde Lium restant** | **~$6.98** |
+| **Exp 4 (imatrix quantization, Affine 9B)** | **~$0.70** |
+| **Total dépensé** | **~$8.55** |
+| **Solde Lium restant** | **~$5.80** |

@@ -1,566 +1,646 @@
-# GPT.md — Analyse technique et feuille de route Ingot SN97
+# Ingot — État du projet et feuille de route de développement
 
-**Dernière mise à jour : 15 décembre 2026**  
-**Projet :** Ingot — Bittensor Subnet 97  
-**Dépôt :** https://github.com/0xRozier/Ingot
+**Dernière mise à jour : 16 décembre 2026**
 
----
+## 1. Objectif du projet
 
-# 1. Synthèse exécutive
+Développer un miner compétitif pour le subnet Ingot de Bittensor.
 
-Le projet Ingot a franchi plusieurs étapes importantes.
+L'objectif est de produire un modèle qui minimise :
 
-L'infrastructure permet désormais :
-- De charger un modèle 9B quantifié avec une mémoire GPU limitée.
-- D'entraîner le modèle end-to-end sur une seule A6000 de 45 Go.
-- De reprendre un entraînement depuis un checkpoint.
-- D'exporter les paramètres optimisés au format GGUF PQ2_0.
-- De vérifier l'intégrité du modèle exporté.
-- D'évaluer les performances avec une métrique KL.
-- De construire un benchmark multi-domaines à partir du véritable dataset Ingot.
+`KL(teacher || miner)`
 
-La nouveauté majeure est la mise en place d'un benchmark déterministe de 120 samples répartis sur 12 domaines, accompagné d'un holdout de 30 samples.
+tout en respectant :
+- Les contraintes mémoire de la compétition.
+- Les contraintes de structure et de métadonnées du modèle Genesis.
+- La compatibilité avec le fork llama.cpp utilisé par le validateur.
+- Le protocole officiel d'évaluation.
+- Les règles de soumission de la compétition.
 
-Une première baseline Genesis a été mesurée :
+### Nouvelle cible prioritaire
 
-| Indicateur | Résultat |
-|---|---:|
-| Samples préparés | 120 |
-| Samples effectivement évalués | 78 |
-| Domaines représentés | 10 / 12 |
-| Genesis KL | **0,1028** |
-| Self-eval Genesis vs Genesis | **0,0000** |
+À la suite de l'annonce de l'équipe Ingot, le format ternaire fixe est abandonné au profit d'une quantification libre.
 
-Cette baseline constitue une avancée importante par rapport aux précédentes évaluations reposant sur quelques prompts artificiels.
+La nouvelle cible prioritaire est :
 
-Cependant, 42 samples sont encore exclus, principalement à cause de leur longueur. Deux domaines, SWE et Terminal, ne sont pas représentés dans les résultats.
-
-La priorité immédiate n'est donc plus de développer une nouvelle méthode d'entraînement, mais de consolider le benchmark et de réévaluer les anciens modèles avec ce nouveau protocole.
-
-**Décision principale : terminer le benchmark, réévaluer le challenger de l'expérience 3, puis seulement lancer un entraînement couvrant davantage de tenseurs.**
-
----
-
-# 2. Objectif technique
-
-L'objectif du miner est de battre le modèle Genesis/King du subnet Bittensor Ingot (SN97), en produisant un modèle quantifié au format GGUF PQ2_0.
-
-## Configuration de référence
-
-| Élément | Valeur |
+| Paramètre | Valeur |
 |---|---|
-| Modèle cible | `qwen35_9b:q2` |
-| Teacher | `Qwen/Qwen3.5-9B` BF16 |
-| Modèle de départ | Genesis GGUF `Ingot-genesis-9B-Q2` |
-| Format | GGUF PQ2_0 |
-| Codes quantifiés | {-1, 0, +1} |
-| Scales | FP16 |
-| Groupes de quantification | 128 poids |
-| Métrique | KL(teacher \|\| miner) |
-| Objectif annoncé | Au moins 3 % meilleur que le King |
-| Marge interne visée | 8 % |
+| Compétition | Affine 9B |
+| Budget mémoire | 6 GB |
+| Format | GGUF |
+| Quantification | Libre, sous réserve de compatibilité |
+| Référence initiale | Genesis Affine 9B |
+| Runtime | Fork llama.cpp du validateur |
 
-Le gain relatif est calculé ainsi :
+La référence exacte du Teacher, du Genesis, du King et du commit llama.cpp doit être vérifiée avant chaque campagne d'entraînement et chaque soumission.
 
-`gain = (KL_genesis - KL_candidat) / KL_genesis`
-
-Un gain positif signifie que le candidat est meilleur que Genesis.
-
-Toutes les comparaisons doivent utiliser exactement :
-- Les mêmes samples.
-- Le même Teacher.
-- Les mêmes paramètres d'évaluation.
-- Les mêmes budgets de réponse.
-- Le même code d'évaluation.
-- Les mêmes règles d'agrégation.
+L'ancien objectif `qwen35_9b:q2` devient un objectif historique et expérimental. Les futurs développements doivent prioritairement viser Affine 9B.
 
 ---
 
-# 3. Historique des expérimentations
+# 2. Historique des expérimentations
 
 ## Expérience 1 — Scale Optim + Greedy Codes
 
-**Résultat : échec malgré une amélioration de la reconstruction locale.**
+Objectif : améliorer la reconstruction des poids ternaires Genesis.
 
-Résultats rapportés :
+Résultats :
+- Genesis KL : 0.07449.
+- Challenger KL : 0.23178.
+- Environ 2,6 millions de codes modifiés sur 62 millions.
+- MSE de reconstruction améliorée sur plusieurs tenseurs.
+- Mapping et packing vérifiés.
 
-| Indicateur | Résultat |
-|---|---:|
-| Genesis KL | 0,07449 |
-| Challenger KL | 0,23178 |
-| Codes modifiés | Environ 2,6 millions |
-| Codes totaux | Environ 62 millions |
+Conclusion :
 
-Les optimisations locales ont amélioré la MSE de reconstruction per-tensor.
+L'amélioration de la MSE locale ne garantit pas une amélioration de la KL end-to-end.
 
-Les contrôles techniques ont également confirmé :
-- Le mapping correct des 201 tenseurs.
-- Un packing identity byte-identical.
-- Une reconstruction inverse correcte.
+Cette approche reste utile pour les diagnostics et les ablations, mais ne constitue pas une stratégie compétitive suffisante.
 
-### Interprétation
+## Expérience 2 — Layerwise KD
 
-Une amélioration de la reconstruction locale ne garantit pas une amélioration de la KL end-to-end.
+Objectif : optimiser les représentations intermédiaires par distillation.
 
-Les optimisations indépendantes des tenseurs peuvent perturber les interactions et les compensations d'erreurs entre les différentes couches.
+Résultats :
+- Genesis KL : 0.636.
+- Challenger KL : 0.862.
+- Dégradation d'environ 35 % sur le protocole utilisé.
 
-### Conclusion
+Conclusion :
 
-Conserver Scale Optim et Greedy Codes comme outils de diagnostic et d'ablation, mais ne pas les utiliser comme stratégie principale d'amélioration du modèle.
+L'amélioration de la MSE des hidden states ne garantit pas une meilleure distribution de sortie.
 
----
+La KL finale doit rester l'objectif principal.
 
-## Expérience 2 — Layerwise Knowledge Distillation
+## Expérience 3 — End-to-End KL Training
 
-**Résultat : dégradation de la KL globale.**
+Objectif : entraîner directement les codes quantifiés en minimisant la KL du Teacher.
 
-Résultats rapportés :
+Configuration :
+- GPU : NVIDIA A6000 45 GB.
+- 32 tenseurs entraînés sur 201.
+- 8 couches full-attention sur 32.
+- 469 exemples d'entraînement.
+- 32 exemples held-out.
+- 300 steps.
+- 469,8 millions de paramètres latents.
 
-| Indicateur | Résultat |
-|---|---:|
-| Samples | 5 |
-| Séquence | 256 tokens |
-| Genesis KL | 0,636 |
-| Challenger KL | 0,862 |
-| Dégradation | Environ 35 % |
-| Codes modifiés | 61 597 |
+Résultats held-out :
+- KL initiale : 0.5953.
+- KL finale : 0.29217.
+- Amélioration : environ 50,9 %.
 
-Les modifications se concentrent principalement dans les groupes de couches 6–7 et 30–31.
-
-La MSE des hidden states s'améliore à certaines frontières de groupes, mais la KL finale se dégrade.
-
-### Interprétation
-
-Une loss intermédiaire sur les hidden states ne remplace pas l'optimisation de la KL des logits finaux.
-
-L'amélioration locale d'un groupe de couches ne garantit pas une amélioration du comportement global du modèle.
-
-### Conclusion
-
-Ne pas utiliser la MSE layerwise comme objectif principal sans démontrer son bénéfice sur la métrique finale.
-
----
-
-## Expérience 3 — End-to-End KL Training partiel
-
-**Résultat : pipeline validé techniquement, amélioration canonique non démontrée.**
-
-Cette expérience a permis de franchir une étape d'ingénierie importante.
-
-### Avancées techniques
-
-Le pipeline single-GPU fonctionne désormais avec :
-- Chargement progressif du modèle 9B.
-- Entraînement sans FSDP2.
+Le pipeline technique a été validé :
+- Chargement progressif.
 - BF16.
 - Adafactor.
 - Gradient checkpointing.
 - Gradient accumulation.
 - Reprise depuis checkpoint.
-- Export des paramètres.
-- Packing GGUF.
-- Évaluation du modèle exporté.
+- Export GGUF.
+- Vérification du round-trip.
 
-### Configuration
+Conclusion :
 
-| Paramètre | Valeur |
+Le pipeline d'entraînement end-to-end fonctionne.
+
+En revanche, la généralisation ne pouvait pas être démontrée avec le seul résultat held-out.
+
+---
+
+# 3. Benchmark multi-domaines v2
+
+Une infrastructure d'évaluation plus robuste a ensuite été mise en place.
+
+## Configuration
+
+- 120 samples préparés.
+- 117 samples retenus.
+- 3 samples exclus selon la limite officielle de contexte.
+- 12 domaines couverts.
+- Échantillonnage déterministe.
+- Limite de contexte basée sur `MAX_MODEL_LEN (36864) - answer_budget(domain)`.
+- Forward en deux phases pour les prompts longs : KV cache puis answer logits.
+
+Le self-eval Genesis contre Genesis donne :
+
+`delta = 0.0000000000`
+
+Cette vérification confirme la cohérence interne du calcul sur les 117 samples.
+
+Elle ne constitue toutefois pas, à elle seule, une preuve de conformité complète avec le validateur officiel.
+
+## Résultat de référence Genesis
+
+KL globale rapportée :
+
+`Genesis KL = 0.1256`
+
+Résultats par domaine :
+
+| Domaine | Genesis KL/token |
 |---|---:|
-| GPU | 1× A6000 45 Go |
-| Tenseurs entraînés | 32 / 201 |
-| Couches entraînées | 8 / 32 |
-| Paramètres latents | 469,8 millions |
-| Samples train | 468 |
-| Samples held-out | 32 |
-| Steps | 300 |
-| Codes modifiés | 1 337 |
+| Math | 0.0376 |
+| Date/time | 0.0661 |
+| Competitive coding | 0.0675 |
+| Reasoning | 0.0675 |
+| Science hard | 0.0759 |
+| Instruction following | 0.0815 |
+| Long context | 0.1138 |
+| Function calling | 0.1248 |
+| Policy/tool use | 0.1408 |
+| Knowledge | 0.2077 |
+| SWE | 0.2498 |
+| Terminal | 0.2772 |
 
-### Résultats held-out
+Ce benchmark constitue une base de recherche importante.
 
-| Indicateur | Valeur |
+Il reste cependant plus petit que l'évaluation de compétition annoncée pour Affine 9B : 1 760 samples.
+
+Autre limite : le protocole utilisé pour les résultats ci-dessous est rapporté avec `max-answer=512`. Il ne faut pas supposer que ce paramètre reproduit intégralement les budgets du validateur.
+
+---
+
+# 4. Premier résultat positif contre Genesis
+
+Le challenger de l'expérience 3 (`best.safetensors`) a été exporté en GGUF puis réévalué sur le benchmark multi-domaines v2.
+
+Résultats :
+
+| Modèle | KL globale |
 |---|---:|
-| KL initiale | 0,5953 |
-| KL finale | 0,29217 |
-| Amélioration rapportée | 50,9 % |
+| Genesis | 0.1256 |
+| Challenger | 0.1229 |
+| Gain relatif | +2,1 % |
 
-L'amélioration held-out est importante.
+Calcul :
 
-Cependant, l'évaluation canonique de l'époque donnait :
+`gain = (KL_genesis - KL_challenger) / KL_genesis`
 
-| Modèle | KL |
-|---|---:|
-| Genesis | 0,053752 |
-| Challenger | 0,054647 |
-| Écart relatif | +1,7 % |
+C'est le premier résultat montrant une amélioration globale contre Genesis sur le benchmark multi-domaines.
 
-Le challenger était donc environ 1,7 % moins bon que Genesis sur cette évaluation.
+## Résultats par domaine
+
+| Domaine | Genesis | Challenger | Variation |
+|---|---:|---:|---:|
+| Terminal | 0.2772 | 0.2368 | -14,6 % |
+| Math | 0.0376 | 0.0365 | -2,9 % |
+| SWE | 0.2498 | 0.2437 | -2,4 % |
+| Function calling | 0.1248 | 0.1222 | -2,1 % |
+| Reasoning | 0.0675 | 0.0663 | -1,8 % |
+| Knowledge | 0.2077 | 0.2063 | -0,7 % |
+| Policy/tool use | 0.1408 | 0.1406 | -0,1 % |
+| Science hard | 0.0759 | 0.0766 | +0,9 % |
+| Competitive coding | 0.0675 | 0.0685 | +1,5 % |
+| Instruction following | 0.0815 | 0.0827 | +1,5 % |
+| Date/time | 0.0661 | 0.0679 | +2,7 % |
+| Long context | 0.1138 | 0.1258 | +10,5 % |
 
 ### Interprétation
 
-Le training end-to-end fonctionne techniquement.
+Points positifs :
+- Forte amélioration sur Terminal.
+- Amélioration sur SWE.
+- Amélioration modérée sur plusieurs autres domaines.
+- Gain global positif malgré une couverture d'entraînement partielle.
 
-Mais l'amélioration sur les données held-out ne se généralise pas automatiquement au benchmark canonique.
+Points négatifs :
+- Régression importante sur Long context.
+- Régressions plus modestes sur Date/time, Instruction following, Competitive coding et Science hard.
 
-Plusieurs hypothèses restent à tester :
+Le gain sur Terminal, domaine non couvert dans le dataset initial d'entraînement, mérite une investigation spécifique.
 
-1. La couverture limitée à 32 tenseurs.
-2. La distribution des données d'entraînement.
-3. Les hyperparamètres.
-4. Le comportement du STE.
-5. Le nombre limité de codes effectivement modifiés.
-6. La représentativité du protocole d'évaluation.
+Il pourrait indiquer une généralisation des modifications apprises, mais cette explication reste une hypothèse.
 
-### Conclusion
+### Limite fondamentale
 
-Cette expérience valide l'architecture d'entraînement single-GPU, mais pas encore la capacité à améliorer Genesis sur la distribution réelle du validateur.
+Ce résultat concerne l'ancien modèle ternaire.
 
----
+Il ne prouve pas que le même gain sera obtenu sur Affine 9B.
 
-# 4. Nouvelle étape majeure : benchmark multi-domaines P0
-
-La dernière mise à jour introduit un benchmark construit à partir du véritable dataset Ingot.
-
-C'est actuellement l'évolution la plus importante du projet.
-
-## 4.1 Préparation des données
-
-Le script `prepare_benchmark.py` :
-
-- Télécharge le dataset Parquet.
-- Filtre la configuration `qwen35_9b`.
-- Effectue un échantillonnage stratifié selon les proportions des domaines.
-- Utilise un classement SHA256 déterministe.
-- Produit `eval_benchmark.jsonl` avec 120 samples.
-- Produit `eval_holdout.jsonl` avec 30 samples.
-
-Cette approche permet de disposer de jeux de données reproductibles et séparés.
-
-## 4.2 Évolutions de canonical_eval.py
-
-Le script a été renforcé avec :
-
-- Budgets `max_answer` configurables par domaine.
-- Ventilation de la KL par domaine.
-- Utilisation de tous les samples fournis via `--data` par défaut.
-- Garde-fou OOM.
-- Filtrage des prompts dépassant 8 192 tokens.
-- Chargement à la demande des logprobs du Teacher.
-
-Ces améliorations rendent le benchmark plus exploitable et réduisent les besoins mémoire.
+Le challenger actuel doit être conservé comme baseline historique, mais il ne faut pas investir massivement dans la poursuite de l'optimisation PQ2_0.
 
 ---
 
-# 5. Première baseline Genesis multi-domaines
+# 5. Nouvelle compétition : Affine 9B
 
-Le premier passage donne les résultats suivants :
+L'équipe Ingot a annoncé :
+- L'abandon du format ternaire fixe.
+- La liberté de choisir les formats de quantification.
+- Une limite mémoire de 6 GB pour Affine 9B.
+- L'obligation de vérifier le fonctionnement du GGUF avec le fork llama.cpp exact du validateur.
 
-| Indicateur | Résultat |
-|---|---:|
-| Samples préparés | 120 |
-| Samples évalués | 78 |
-| Domaines évalués | 10 / 12 |
-| Genesis KL | **0,1028** |
-| Self-eval delta | **0,0000** |
+La stratégie doit donc changer.
 
-Le self-eval Genesis contre Genesis retourne exactement zéro différence.
+L'objectif n'est plus d'optimiser des codes ternaires, mais de rechercher la meilleure représentation possible des poids sous une contrainte mémoire.
 
-C'est un contrôle important qui confirme la cohérence interne de la comparaison.
+## Principe
 
-## 5.1 Résultats par domaine
+Trouver une quantification qui minimise :
 
-| Domaine | KL/token | Samples |
-|---|---:|---:|
-| Math | 0,0376 | 11 |
-| Date_time | 0,0661 | 6 |
-| Competitive_coding | 0,0675 | 3 |
-| Reasoning | 0,0675 | 9 |
-| Science_hard | 0,0759 | 6 |
-| Instruction_following | 0,0815 | 12 |
-| Function_calling | 0,1305 | 13 |
-| Policy_tool_use | 0,1432 | 7 |
-| Long_context | 0,1882 | 1 |
-| Knowledge | 0,2077 | 10 |
+`KL(teacher || miner)`
 
-### Observations
+sous la contrainte :
 
-Les domaines ne présentent pas tous la même difficulté.
+`model_memory <= 6 GB`
 
-Les résultats suggèrent notamment :
+Il faut également respecter toutes les contraintes de structure du Genesis et de compatibilité runtime.
 
-- Math est relativement bien maîtrisé.
-- Knowledge présente une KL élevée.
-- Function_calling et Policy_tool_use sont également difficiles.
-- Long_context présente une KL élevée, mais son résultat repose sur un seul sample.
+## Pistes techniques
 
-Ces observations peuvent guider les futures expérimentations.
+### A. Quantification uniforme
 
-Il ne faut cependant pas conclure qu'un domaine est intrinsèquement difficile à partir de quelques samples seulement.
+Évaluer plusieurs formats disponibles :
+- Q2.
+- Q3.
+- Q4.
+- Q5.
+- Q6.
+- Q8.
 
----
+Les formats exacts doivent être sélectionnés parmi ceux réellement supportés par le fork du validateur.
 
-# 6. Limites actuelles du benchmark
+Objectif : établir une baseline qualité/taille.
 
-C'est actuellement le principal point de vigilance.
+### B. Quantification mixte
 
-## 6.1 Les 42 samples exclus
+Piste prioritaire.
 
-Sur les 120 samples préparés, seuls 78 sont évalués.
+Le principe est d'allouer davantage de précision aux tenseurs qui contribuent le plus à la KL.
 
-Les 42 autres sont exclus à cause du filtre :
+Exemple de configuration expérimentale :
 
-`MAX_PROMPT_TOKENS = 8192`
-
-Cela entraîne plusieurs conséquences.
-
-| Domaine | Situation |
+| Partie du modèle | Format potentiel |
 |---|---|
-| SWE | 0 sample évalué |
-| Terminal | 0 sample évalué |
-| Long_context | 1 sample évalué |
+| Embeddings | Q4 ou supérieur |
+| Couches sensibles | Q5 |
+| Couches intermédiaires | Q4 |
+| Couches robustes | Q3 |
+| Normes | BF16 ou type Genesis |
 
-Le benchmark ne couvre donc pas correctement les 12 domaines.
+Ces choix ne sont que des hypothèses initiales.
 
-Il faut comprendre pourquoi les prompts dépassent cette limite et vérifier si le validateur officiel accepte ces longueurs.
+La répartition doit être déterminée par les mesures, pas par une règle arbitraire.
 
-Si le validateur les accepte, il faudra améliorer le traitement local plutôt que supprimer les samples.
+### C. Optimisation des paramètres de quantification
 
-Pistes :
-- Évaluation séquentielle.
-- Attention optimisée.
-- Gestion mémoire plus efficace.
-- Chargement progressif.
-- Traitement spécifique des longues séquences.
+Tester :
+- Optimisation des scales.
+- Optimisation des zero-points si le format les utilise.
+- Calibration par tenseur.
+- Calibration par couche.
+- Optimisation tenant compte de la distribution des activations.
+- Distillation end-to-end après quantification.
 
-Ne pas tronquer les prompts ou les réponses sans vérifier que cela correspond au protocole officiel.
+### D. Distillation end-to-end
 
-## 6.2 Budgets de réponse
+Réutiliser l'infrastructure de l'expérience 3.
 
-La baseline actuelle utilise `--max-answer 512`.
+Adapter :
+- Les paramètres optimisés.
+- Les formats de poids.
+- Le processus de reconstruction.
+- Le STE ou les approximations de gradient nécessaires.
+- L'export GGUF.
+- Le chargement dans le runtime cible.
 
-Or les budgets configurés par domaine peuvent être nettement supérieurs.
-
-Cette limite peut modifier les tokens évalués et donc la KL obtenue.
-
-Il faut vérifier que les budgets locaux correspondent exactement à ceux du validateur.
-
-## 6.3 Agrégation par domaine
-
-Le code calcule une KL moyenne par domaine, puis agrège les résultats selon le nombre de samples.
-
-Il faut systématiquement conserver :
-
-- KL globale.
-- KL par domaine.
-- Nombre de samples par domaine.
-- Nombre de tokens évalués par domaine.
-
-Un domaine avec un seul sample peut avoir un poids important dans l'agrégation par domaine.
-
-La représentativité du sampling est donc essentielle.
-
-## 6.4 Cache des logprobs Teacher
-
-Le cache doit être associé à une empreinte de configuration.
-
-Cette empreinte devrait inclure :
-
-- Révision du Teacher.
-- Hash du dataset.
-- Liste des samples.
-- Configuration de rendu.
-- Paramètres de tokenisation.
-- Budgets de réponse.
-- Paramètres d'évaluation.
-
-Si l'un de ces éléments change, le cache doit être invalidé ou reconstruit.
-
-Cela évite de comparer des modèles avec des logprobs Teacher issues d'une ancienne configuration.
-
-## 6.5 Alignement avec le validateur de production
-
-Le self-eval Genesis/Genesis à zéro est une excellente validation interne.
-
-Mais il ne prouve pas à lui seul que le benchmark reproduit exactement le validateur de production.
-
-Il faut encore vérifier :
-
-- Le rendu des conversations.
-- La tokenisation.
-- Les masques de tokens.
-- Les budgets de réponse.
-- La direction KL.
-- La précision numérique.
-- Les logprobs du Teacher.
-- L'agrégation finale.
+L'objectif est de minimiser directement la KL du Teacher, plutôt que de se limiter à la MSE des poids ou des hidden states.
 
 ---
 
-# 7. Stratégie recommandée pour la suite
+# 6. Feuille de route priorisée
 
-La nouvelle baseline change légèrement les priorités.
+## P0 — Sécuriser les spécifications officielles
 
-Avant de lancer un nouvel entraînement, il faut exploiter le benchmark multi-domaines.
+Avant tout entraînement important :
 
-## P0 — Terminer et stabiliser le benchmark
+- [ ] Récupérer le dernier commit du dépôt Ingot.
+- [ ] Lire le `llms.txt` actuel.
+- [ ] Identifier le Teacher Affine 9B exact.
+- [ ] Identifier le Genesis Affine 9B exact.
+- [ ] Identifier le King actuel.
+- [ ] Récupérer le commit précis du fork llama.cpp.
+- [ ] Vérifier les formats GGUF acceptés.
+- [ ] Vérifier la limite mémoire exacte et sa méthode de calcul.
+- [ ] Vérifier les contraintes de tenseurs et de métadonnées.
+- [ ] Vérifier le nombre de samples et les budgets de réponse du validateur.
+- [ ] Identifier le protocole exact de calcul et d'agrégation de la KL.
+
+**Livrable attendu :** un document `AFFINE_SPEC.md` contenant toutes les contraintes officielles, les versions et les commandes de validation.
+
+Ne pas commencer une campagne coûteuse avant cette étape.
+
+## P1 — Construire le nouveau benchmark Affine
+
+Le benchmark 117 samples reste utile, mais il doit être adapté à la nouvelle cible.
 
 Actions :
 
-1. Comprendre les 42 samples exclus.
-2. Récupérer SWE et Terminal si ces domaines sont inclus dans le protocole officiel.
-3. Améliorer la représentation de Long_context.
-4. Vérifier les budgets de réponse par domaine.
-5. Conserver les statistiques par domaine et par tokens.
-6. Sécuriser le cache Teacher par empreinte.
-7. Vérifier l'alignement avec le validateur de production.
+- [ ] Télécharger ou récupérer le Teacher Affine 9B.
+- [ ] Récupérer le Genesis Affine 9B.
+- [ ] Adapter le chargement du Teacher.
+- [ ] Vérifier les templates de conversation et le tokenizer.
+- [ ] Vérifier les budgets de réponse par domaine.
+- [ ] Adapter la gestion des prompts longs.
+- [ ] Reproduire le self-eval Genesis contre Genesis.
+- [ ] Vérifier que la KL est exactement nulle dans les conditions attendues.
+- [ ] Conserver le détail KL par domaine.
+- [ ] Enregistrer les nombres de samples et de tokens évalués.
 
-**Critère de sortie :** benchmark reproductible, représentatif des domaines et fidèle au protocole officiel.
+Préparer trois niveaux d'évaluation :
 
-## P1 — Réévaluer le challenger de l'expérience 3
+1. Smoke test : quelques prompts pour vérifier le pipeline.
+2. Benchmark local : environ 117 samples pour les itérations rapides.
+3. Évaluation de référence : protocole complet aussi proche que possible des 1 760 samples officiels.
 
-C'est probablement l'expérience offrant le meilleur rapport information/coût.
+**Livrable attendu :** un benchmark Affine reproductible, avec baseline Genesis et résultats détaillés.
 
-Le GGUF du challenger existe déjà.
+## P2 — Établir les baselines de quantification
 
-Il suffit de le comparer au Genesis sur le nouveau benchmark, dans exactement les mêmes conditions.
+Produire plusieurs GGUF conformes.
 
-Cette expérience permettra de déterminer si :
+Candidats initiaux :
 
-- Le challenger dégrade tous les domaines.
-- Il améliore certains domaines et en dégrade d'autres.
-- Son ancien résultat dépendait fortement du jeu de prompts utilisé.
-- Il existe des gains localisés qui méritent une investigation.
+| Candidat | Description |
+|---|---|
+| A | Genesis Affine original |
+| B | Quantification uniforme Q4 |
+| C | Quantification uniforme Q3 |
+| D | Quantification uniforme Q5 si le budget le permet |
+| E | Quantification mixte Q3/Q4 |
+| F | Quantification mixte Q3/Q4/Q5 |
 
-Je recommande de faire cette évaluation avant toute modification supplémentaire des poids.
+Pour chaque candidat, mesurer :
 
-## P2 — Profilage de l'entraînement des 201 tenseurs
+- Taille totale des tenseurs.
+- Taille du GGUF.
+- KL globale.
+- KL par domaine.
+- Temps d'inférence.
+- Consommation mémoire.
+- Compatibilité avec le fork llama.cpp.
 
-Le training partiel n'a entraîné que 32 tenseurs sur 201.
+Ne pas comparer des candidats utilisant des références Teacher ou des protocoles différents.
 
-L'entraînement complet est une hypothèse intéressante à tester.
+**Livrable attendu :** un tableau comparatif permettant d'identifier le meilleur compromis KL/mémoire.
 
-Mais il ne faut pas considérer qu'il garantira une amélioration.
+## P3 — Identifier les tenseurs sensibles
 
-Avant de louer une infrastructure coûteuse, mesurer :
+Objectif : déterminer où investir le budget mémoire.
 
-- Mémoire des paramètres.
-- Mémoire des gradients.
-- Mémoire de l'optimizer.
-- Temps par step.
-- Débit d'entraînement.
-- Coût total estimé.
-- Stabilité de l'export.
-- Stabilité de la reprise.
+Expériences :
 
-Tester d'abord les possibilités suivantes :
+- [ ] Comparaison de plusieurs niveaux de quantification par tenseur.
+- [ ] Ablation par couche.
+- [ ] Ablation par groupe de couches.
+- [ ] Analyse des embeddings et des normes.
+- [ ] Analyse des couches attention.
+- [ ] Analyse des couches MLP.
+- [ ] Mesure de l'impact sur la KL globale.
+- [ ] Mesure de l'impact sur chaque domaine.
 
-- Gradient checkpointing.
-- Optimizer CPU offload.
-- Chargement progressif.
-- Optimisations mémoire.
+Construire une estimation de la sensibilité de chaque tenseur à la quantification.
 
-L'estimation de 60 à 70 Go de VRAM doit être confirmée par un profilage réel.
+Attention : une sensibilité mesurée isolément peut différer de l'impact d'une combinaison de changements. Les interactions doivent être vérifiées.
 
-Une A100 80 Go peut être une option, mais il ne faut pas réserver une machine coûteuse sans test préalable.
+**Livrable attendu :** un profil de sensibilité des tenseurs et une première allocation optimisée du budget mémoire.
 
-## P3 — Entraînement end-to-end multi-domaines
+## P4 — Optimisation end-to-end par KL
 
-Une fois le benchmark stabilisé :
+Réutiliser le pipeline d'entraînement précédent.
 
-- Utiliser des données multi-domaines.
-- Conserver le holdout séparé.
-- Comparer 32 tenseurs et 201 tenseurs.
-- Tester plusieurs learning rates.
-- Sélectionner les checkpoints sur la KL de validation.
-- Analyser les résultats par domaine.
+Adapter le système à la quantification affine et aux nouveaux formats.
 
-Il faut modifier un seul facteur à la fois.
+Expériences à mener :
 
-Par exemple :
+- [ ] Calibration initiale des scales.
+- [ ] Optimisation directe des paramètres de quantification.
+- [ ] Distillation sur plusieurs domaines.
+- [ ] Sélection des tenseurs entraînables.
+- [ ] Comparaison de plusieurs learning rates.
+- [ ] Comparaison des stratégies STE.
+- [ ] Évaluation régulière sur un holdout indépendant.
+- [ ] Sauvegarde des checkpoints.
+- [ ] Reprise après interruption.
+- [ ] Export GGUF à chaque checkpoint pertinent.
 
-| Expérience | Couverture | Dataset | Objectif |
-|---|---|---|---|
-| A | 32 tenseurs | Multi-domaines | Mesurer l'effet des données |
-| B | 201 tenseurs | Même dataset | Mesurer l'effet de la couverture |
-| C | 201 tenseurs | Dataset enrichi | Tester la généralisation |
-| D | 201 tenseurs | Même dataset | Comparer les learning rates |
+Ne pas sélectionner un checkpoint uniquement sur la KL d'entraînement.
 
-Ne pas augmenter simplement le nombre de steps sans comprendre le plateau observé dans l'expérience 3.
+La sélection doit se faire sur la KL multi-domaines de validation.
 
-## P4 — Évaluation finale et soumission
+## P5 — Corriger les régressions par domaine
 
-Ne soumettre un modèle que s'il remplit toutes les conditions :
+L'expérience 3 a montré une régression de 10,5 % sur Long context.
 
-- GGUF valide.
-- Packing vérifié.
-- Benchmark représentatif.
-- Comparaison directe avec Genesis.
-- Gain reproductible.
-- Absence de régression majeure sur les domaines.
-- Résultat confirmé sur le test final.
+Cette faiblesse doit être étudiée, même si les résultats appartiennent à l'ancien modèle ternaire.
 
-L'objectif reste un gain d'au moins 3 % sur le King, avec une marge interne de 8 %.
+Pistes :
+
+- Ajouter des exemples longs dans le dataset d'entraînement.
+- Introduire des prompts de différentes longueurs.
+- Tester des budgets de réponse réalistes.
+- Mesurer séparément la KL sur les séquences longues.
+- Renforcer éventuellement leur contribution à la loss.
+- Vérifier les interactions entre quantification des couches attention et qualité sur les longues séquences.
+
+Ne pas sacrifier arbitrairement un domaine pour en améliorer un autre.
+
+L'objectif reste la meilleure KL globale sous le protocole officiel.
+
+## P6 — Validation llama.cpp
+
+Étape obligatoire avant toute soumission.
+
+Le validateur utilise un fork précis de llama.cpp.
+
+Actions :
+
+- [ ] Récupérer le commit exact.
+- [ ] Compiler le fork.
+- [ ] Charger le GGUF avec ce binaire.
+- [ ] Vérifier toutes les métadonnées.
+- [ ] Vérifier tous les tenseurs.
+- [ ] Vérifier le fonctionnement des formats utilisés.
+- [ ] Exécuter des générations de test.
+- [ ] Vérifier le calcul des logits.
+- [ ] Vérifier les longues séquences.
+- [ ] Mesurer la mémoire réelle.
+- [ ] Exécuter la commande officielle `ingot check-model`.
+
+Un modèle qui fonctionne dans Transformers mais échoue dans le fork du validateur n'est pas soumissionnable.
+
+**Aucun modèle ne doit être soumis avant cette validation.**
+
+## P7 — Évaluation complète et soumission
+
+Avant toute tentative compétitive :
+
+- [ ] Évaluation complète sur le benchmark local.
+- [ ] Vérification du gain contre le King actuel.
+- [ ] Vérification de la marge officielle de victoire.
+- [ ] Vérification de la taille.
+- [ ] Vérification de la compatibilité runtime.
+- [ ] Vérification du hash final.
+- [ ] Vérification de la version Teacher active.
+- [ ] Vérification du coût d'enregistrement.
+- [ ] Vérification de la hotkey.
+- [ ] Archivage de tous les résultats.
+
+Une hotkey doit être considérée comme une tentative compétitive précieuse.
+
+Les expérimentations doivent être effectuées localement avant de consommer une hotkey.
 
 ---
 
-# 8. Tableau de suivi
+# 7. Gestion des versions et reproductibilité
 
-| Priorité | Action | État |
+Chaque résultat doit être associé à un ensemble précis de références.
+
+Créer un manifeste pour chaque expérience contenant :
+
+- Commit du dépôt Ingot.
+- Commit du fork llama.cpp.
+- Identifiant du Teacher.
+- Identifiant du Genesis.
+- Identifiant du King.
+- Hash du dataset.
+- Hash des samples.
+- Tokenizer.
+- Chat template.
+- Budgets de réponse.
+- Paramètres d'évaluation.
+- Formats de quantification.
+- Hash du GGUF.
+- Taille réelle des tenseurs.
+- Résultats KL globaux.
+- Résultats KL par domaine.
+
+Les caches de logprobs du Teacher doivent être invalidés si changent :
+- Le Teacher.
+- Le tokenizer.
+- Le chat template.
+- Les données.
+- Les budgets.
+- Les paramètres d'évaluation.
+
+Ne jamais comparer directement des KL calculées avec des versions différentes du Teacher ou des protocoles différents.
+
+---
+
+# 8. Structure de fichiers recommandée
+
+Organiser le dépôt de recherche de la manière suivante :
+
+```text
+Ingot/
+├── GPT.md
+├── AFFINE_SPEC.md
+├── RESULTS.md
+├── configs/
+│   ├── affine_baseline.yaml
+│   ├── quant_uniform.yaml
+│   └── quant_mixed.yaml
+├── data/
+│   ├── benchmark/
+│   ├── holdout/
+│   └── manifests/
+├── scripts/
+│   ├── prepare_benchmark.py
+│   ├── canonical_eval.py
+│   ├── quantize_baseline.py
+│   ├── analyze_tensors.py
+│   ├── train_kl.py
+│   └── validate_gguf.py
+├── experiments/
+│   ├── old_ternary/
+│   └── affine_9b/
+│       ├── baselines/
+│       ├── mixed_quant/
+│       ├── distillation/
+│       └── final/
+└── results/
+    ├── benchmark/
+    ├── per_domain/
+    └── manifests/
+```
+
+Cette organisation est une proposition : elle doit être adaptée aux fichiers et conventions déjà présents dans le dépôt.
+
+---
+
+# 9. Critères de réussite
+
+Un modèle ne doit être considéré comme candidat à la soumission que si les conditions suivantes sont remplies :
+
+| Critère | Condition |
+|---|---|
+| Teacher | Version exacte identifiée |
+| Benchmark | Protocole reproductible |
+| Genesis | Baseline vérifiée |
+| KL globale | Gain robuste contre le King |
+| KL par domaine | Régressions comprises |
+| Mémoire | Sous la limite officielle |
+| GGUF | Structure conforme |
+| llama.cpp | Chargement et inférence validés |
+| Hash | Vérifié |
+| Soumission | Hotkey et compétition correctes |
+
+Le gain doit dépasser la marge officielle avec une marge de sécurité.
+
+Un résultat positif sur 117 samples ne suffit pas à garantir une victoire sur 1 760 samples.
+
+---
+
+# 10. Tableau de suivi
+
+| Priorité | Tâche | État |
 |---|---|---|
-| P0.1 | Génération benchmark 120 + holdout 30 | Terminé |
-| P0.2 | Baseline Genesis sur 78 samples | Terminé |
-| P0.3 | Self-eval delta zéro | Terminé |
-| P0.4 | Comprendre les samples exclus | À faire |
-| P0.5 | Récupérer SWE et Terminal | À faire |
-| P0.6 | Améliorer la représentation Long_context | À faire |
-| P0.7 | Vérifier les budgets officiels | À faire |
-| P0.8 | Sécuriser le cache Teacher | À faire |
-| P1 | Réévaluer le challenger de l'expérience 3 | À faire |
-| P2 | Profiler l'entraînement des 201 tenseurs | À faire |
-| P3 | Entraînement end-to-end multi-domaines | À faire |
-| P4 | Évaluation finale complète | À faire |
-| P5 | Soumission d'un modèle gagnant | À faire |
+| P0 | Récupérer les spécifications Affine officielles | À faire / vérifier |
+| P0 | Identifier Teacher, Genesis et King | À faire / vérifier |
+| P0 | Identifier le commit llama.cpp | À faire |
+| P1 | Adapter le benchmark 117 samples | À faire |
+| P1 | Valider le self-eval Genesis | À faire |
+| P1 | Construire le benchmark complet | À faire |
+| P2 | Produire les baselines Q3/Q4/Q5 | À faire |
+| P2 | Tester la quantification mixte | À faire |
+| P3 | Identifier les tenseurs sensibles | À faire |
+| P4 | Adapter le training end-to-end | À faire |
+| P4 | Construire un dataset multi-domaines | À faire |
+| P5 | Corriger les régressions par domaine | À faire |
+| P6 | Valider le GGUF avec llama.cpp | À faire |
+| P7 | Effectuer l'évaluation finale | À faire |
+| P7 | Soumettre le meilleur modèle | En attente |
 
 ---
 
-# 9. Verdict final
+# 11. Décision stratégique
 
-Le projet a désormais deux acquis importants :
+La priorité n'est plus de poursuivre l'optimisation du modèle ternaire historique.
 
-**1. Une infrastructure d'entraînement crédible.**
+Le résultat de +2,1 % contre Genesis est une preuve encourageante que l'approche end-to-end par KL peut améliorer un modèle quantifié.
 
-Le pipeline end-to-end fonctionne sur une seule A6000 et permet de charger, entraîner, reprendre, exporter et évaluer un modèle 9B quantifié.
+Mais le véritable objectif est désormais de reproduire et dépasser ce type de gain sur Affine 9B.
 
-**2. Une infrastructure d'évaluation beaucoup plus sérieuse.**
+La stratégie recommandée est :
 
-Le nouveau benchmark repose sur le dataset Ingot, utilise un sampling déterministe, sépare benchmark et holdout et fournit des résultats par domaine.
+1. Sécuriser les spécifications exactes de la nouvelle compétition.
+2. Reproduire le benchmark sur le nouveau Teacher.
+3. Construire plusieurs baselines de quantification.
+4. Identifier les tenseurs les plus sensibles.
+5. Optimiser la répartition du budget mémoire.
+6. Appliquer la distillation end-to-end.
+7. Valider le GGUF dans le runtime officiel.
+8. Soumettre uniquement après une évaluation locale suffisamment robuste.
 
-La baseline Genesis KL = 0,1028 sur 78 samples et 10 domaines est un premier point de référence utile.
+## Conclusion
 
-Mais elle n'est pas encore suffisamment représentative pour être considérée comme la mesure finale de performance du subnet.
+Les acquis les plus importants du projet sont désormais :
+- Un pipeline d'évaluation KL.
+- Un benchmark multi-domaines.
+- Une infrastructure de distillation end-to-end.
+- Une première démonstration d'amélioration globale contre Genesis.
+- Une expérience concrète de création et validation de GGUF.
 
-### Décision recommandée
+Le prochain avantage compétitif doit venir de la combinaison de ces acquis avec une quantification mixte optimisée directement pour la KL.
 
-L'ordre de travail doit être :
-
-1. Terminer le benchmark multi-domaines.
-2. Vérifier sa fidélité au validateur.
-3. Réévaluer l'ancien challenger sur ce nouveau benchmark.
-4. Profiler l'entraînement des 201 tenseurs.
-5. Lancer des expériences end-to-end multi-domaines contrôlées.
-6. Soumettre uniquement après un gain robuste sur le test final.
-
-**L'objectif immédiat n'est pas de faire tourner un entraînement plus gros ou plus long. C'est de démontrer, avec une évaluation représentative et reproductible, qu'une modification exportée du modèle améliore réellement la KL sur la distribution du validateur.**
-
----
-
-# 10. Sources
-
-Dépôt principal :  
-https://github.com/0xRozier/Ingot
-
-Fichiers de référence :
-- `PLAN.md`
-- `RESULTS.md`
-- `work/prepare_benchmark.py`
-- `work/canonical_eval.py`
-
-Les résultats des différentes expériences proviennent de protocoles distincts. Les KL ne doivent pas être comparées directement lorsque les jeux de données, les budgets ou les paramètres d'évaluation diffèrent.
+**Objectif final : obtenir le meilleur modèle Affine 9B possible sous 6 GB, compatible avec le validateur Ingot et capable de battre le King avec une marge reproductible.**
